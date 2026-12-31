@@ -13,8 +13,6 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
 
-pub const WIDTH: f32 = 240.;
-
 pub struct Sidebar {
     state: Entity<State>,
     /// The row under the pointer shows its buttons.
@@ -179,7 +177,7 @@ impl Render for Sidebar {
                 this.state.update(cx, |s, cx| s.show_settings(page, cx))
             })
         };
-        let side = v_flex().id("sidebar").w(px(WIDTH)).h_full().flex_shrink_0().bg(cx.theme().sidebar).child(top);
+        let side = v_flex().id("sidebar").size_full().bg(cx.theme().sidebar).child(top);
         if let Some(open) = s.settings {
             let back = item("back", "Threads", false, cx).on_click(settings(None));
             let pages = v_flex().id("pages").role(Role::Navigation).aria_label("Settings").mt_2();
@@ -195,13 +193,11 @@ impl Render for Sidebar {
             .child(Icon::new(IconName::Plus).size_4())
             .child(div().flex_1().child("New Thread"))
             .child(div().text_size(px(11.)).text_color(Palette::of(cx).faint).child("⌘N"));
-        let gear = item("settings", "Settings", false, cx)
-            .on_click(settings(Some(Page::Appearance)))
-            .tooltip(|window, cx| Tooltip::new("Settings (⌘,)").build(window, cx))
-            .child(Icon::new(IconName::Settings2).size_4())
-            .child("Settings");
+        let gear = icon_button("settings", IconName::Settings, "Settings", cx)
+            .tooltip("Settings (⌘,)")
+            .on_click(settings(Some(Page::Appearance)));
         side.child(div().px_2().child(new))
             .child(div().flex_1().min_h_0().mt_1().child(self.threads(cx).size_full().overflow_y_scrollbar()))
-            .child(div().p_2().child(gear))
+            .child(h_flex().p_2().justify_end().child(gear))
     }
 }

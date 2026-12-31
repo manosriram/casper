@@ -32,12 +32,16 @@ pub struct Shell {
     focus: FocusHandle,
     /// The theme that was applied.
     theme: prefs::Theme,
-    /// How wide the preview is while its edge is dragged.
-    width: Option<f32>,
+    /// The edge that's being dragged, and how wide its pane is meanwhile.
+    dragged: Option<(Edge, f32)>,
 }
 
-/// The preview's edge, being dragged.
-struct Edge;
+/// The edge of a pane that can be made wider.
+#[derive(Clone, Copy, PartialEq)]
+enum Edge {
+    Sidebar,
+    Preview,
+}
 
 impl Render for Edge {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -81,7 +85,7 @@ impl Shell {
             cx.observe(&preview, |_, _, cx| cx.notify()).detach();
             Parts { state, sidebar, transcript, composer, settings, preview }
         });
-        Self { parts, focus, theme, width: None }
+        Self { parts, focus, theme, dragged: None }
     }
 
     /// ⌥A and ⌥D answer the oldest request. Holding them doesn't answer the next one too.
@@ -112,12 +116,46 @@ impl Shell {
         }
     }
 
-    /// Keeps the width that the preview's edge was dragged to, or moved to with the arrow keys.
-    fn keep_width(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
-        self.width = None;
-        if let (Some(width), Ok(p)) = (width, &self.parts) {
-            p.state.update(cx, |s, cx| s.set(|p| p.preview_width = width, cx));
+    /// Keeps the width that a pane's edge was dragged to, or moved to with the arrow keys.
+    fn keep_width(&mut self, set: Option<(Edge, f32)>, cx: &mut Context<Self>) {
+        self.dragged = None;
+        if let (Some((edge, width)), Ok(p)) = (set, &self.parts) {
+            let change = |p: &mut prefs::Prefs| match edge {
+                Edge::Sidebar => p.sidebar_width = width,
+                Edge::Preview => p.preview_width = width,
+            };
+            p.state.update(cx, |s, cx| s.set(change, cx));
         }
+    }
+
+    /// How wide a pane is, between `least` and `most`.
+    fn width(&self, edge: Edge, kept: f32, (least, most): (f32, f32)) -> f32 {
+        self.dragged.filter(|d| d.0 == edge).map_or(kept, |d| d.1).clamp(least, most)
+    }
+
+    /// An edge to drag, or to reach with Tab and move with the arrow keys.
+    fn edge(&self, edge: Edge, now: f32, (least, most): (f32, f32), cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (id, label, at, wider) = match edge {
+            Edge::Sidebar => ("sidebar-edge", "Resize sidebar", HandleEdge::Leading, "right"),
+            Edge::Preview => ("preview-edge", "Resize Live Preview", HandleEdge::Trailing, "left"),
+        };
+        resize_handle(id, Axis::Horizontal)
+            .inside(at)
+            .on_drag(edge, |edge, _, _, cx| cx.new(|_| *edge))
+            .role(Role::Splitter)
+            .aria_label(label)
+            .tab_index(0)
+            .focus_visible(|s| s.bg(cx.theme().ring))
+            // It covers the page, which then doesn't hear of a button that's let go here.
+            .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.keep_width(this.dragged, cx)))
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                let by = match e.keystroke.key.as_str() {
+                    key if key == wider => 24.,
+                    "left" | "right" => -24.,
+                    _ => return,
+                };
+                this.keep_width(Some((edge, (now + by).clamp(least, most))), cx);
+            }))
     }
 }
 
@@ -202,35 +240,31 @@ impl Render for Shell {
         });
         let main = v_flex().id("main").flex_1().min_w_0().h_full().child(bar).children(chat).children(new);
         let main = main.children(s.settings.map(|_| div().flex_1().min_h_0().child(settings.clone())));
-        let space = window.viewport_size().width.as_f32() - if open { sidebar::WIDTH } else { 0. };
-        // The chat keeps 320, unless the window is too small for both.
-        let most = (space - 320.).max(160.);
-        let width = self.width.unwrap_or(s.prefs.preview_width).clamp(160., most);
-        let edge = beside.then(|| {
-            resize_handle("preview-edge", Axis::Horizontal)
-                .inside(HandleEdge::Trailing)
-                .on_drag(Edge, |_, _, _, cx| cx.new(|_| Edge))
-                .role(Role::Splitter)
-                .aria_label("Resize Live Preview")
-                .tab_index(0)
-                .focus_visible(|s| s.bg(cx.theme().ring))
-                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
-                    "left" => this.keep_width(Some((width + 24.).min(most)), cx),
-                    "right" => this.keep_width(Some((width - 24.).max(160.)), cx),
-                    _ => {}
-                }))
-        });
-        let pane = beside.then(|| div().w(px(width)).h_full().flex_shrink_0().child(preview.clone()));
+        // The chat keeps 320, or 480 without a preview, as the controls of a new thread need that.
+        let space = window.viewport_size().width.as_f32() - 320.;
+        let sides = (180., (space - 160.).clamp(180., 420.));
+        let side = self.width(Edge::Sidebar, s.prefs.sidebar_width, sides);
+        let wides = (160., (space - if open { side } else { 0. }).max(160.));
+        let wide = self.width(Edge::Preview, s.prefs.preview_width, wides);
+        let side_edge = open.then(|| self.edge(Edge::Sidebar, side, sides, cx));
+        let wide_edge = beside.then(|| self.edge(Edge::Preview, wide, wides, cx));
+        let pane = |width| div().w(px(width)).h_full().flex_shrink_0();
+        let left = open.then(|| pane(side).child(sidebar.clone()));
+        let right = beside.then(|| pane(wide).child(preview.clone()));
         page.on_action(cx.listener(Self::preview_address))
             .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<Edge>, window, cx| {
-                let width = window.viewport_size().width - e.event.position.x;
-                this.width = Some(width.as_f32().clamp(160., most));
+                let (edge, x) = (*e.drag(cx), e.event.position.x.as_f32());
+                let width = match edge {
+                    Edge::Sidebar => x.clamp(sides.0, sides.1),
+                    Edge::Preview => (window.viewport_size().width.as_f32() - x).clamp(wides.0, wides.1),
+                };
+                this.dragged = Some((edge, width));
                 cx.notify();
             }))
-            .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.keep_width(this.width, cx)))
-            .when(open, |d| d.child(sidebar.clone()))
-            .child(main.relative().children(edge))
-            .children(pane)
+            .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.keep_width(this.dragged, cx)))
+            .children(left)
+            .child(main.relative().children(side_edge).children(wide_edge))
+            .children(right)
     }
 }
 

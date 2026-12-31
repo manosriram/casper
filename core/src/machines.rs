@@ -397,10 +397,13 @@ pub fn normalize_remote_folder(folder: &str) -> Result<String, String> {
     }
 }
 
-/// The full path of `folder` on `m`, which starts with `~`. Agents need it: they quote it, or get it without a shell.
+/// The full path of `folder` on `m`, if there is one. Agents need it: they quote it, or get it without a shell.
 pub async fn resolve_remote_folder(m: &Machine, path: &str, folder: &str) -> Result<String, String> {
-    let rest = folder.trim_start_matches('~').trim_start_matches('/');
-    let mut cmd = ssh_command(m, path, &format!("cd ~/{} && pwd", shell_quote(rest)));
+    let to = match folder.strip_prefix('~') {
+        Some(rest) => format!("~/{}", shell_quote(rest.trim_start_matches('/'))),
+        None => shell_quote(folder),
+    };
+    let mut cmd = ssh_command(m, path, &format!("cd {to} && pwd"));
     cmd.stdin(Stdio::null()).kill_on_drop(true);
     let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
         .await

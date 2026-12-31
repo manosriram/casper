@@ -5,8 +5,9 @@ use crate::store::Machine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::RwLock;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -114,6 +115,39 @@ fn antigravity_asks(mcp: Option<(&str, &str)>) -> Result<(), String> {
         .map_err(|e| format!("Couldn't configure Antigravity: {e}"))
 }
 
+/// The files the user chose for the CLIs on this machine, in the order of `Provider::ALL`.
+static CHOSEN: RwLock<[Option<PathBuf>; 3]> = RwLock::new([None, None, None]);
+
+/// The full path of a program, if `typed` is one.
+pub fn program(typed: &str) -> Result<PathBuf, String> {
+    let typed = typed.trim();
+    let path = match typed.strip_prefix("~/") {
+        Some(rest) => std::env::home_dir().unwrap_or_default().join(rest),
+        None => PathBuf::from(typed),
+    };
+    if !path.is_absolute() {
+        return Err("Enter a full path, starting with / or ~.".into());
+    }
+    if !path.is_file() {
+        return Err(format!("There's no file at {typed}."));
+    }
+    if !can_run(&path) {
+        return Err(format!("{typed} isn't a program that can be run."));
+    }
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn can_run(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn can_run(_: &Path) -> bool {
+    true
+}
+
 impl Provider {
     pub const ALL: [Self; 3] = [Self::Claude, Self::OpenCode, Self::Antigravity];
 
@@ -137,7 +171,7 @@ impl Provider {
         }
     }
 
-    fn bin(self) -> &'static str {
+    pub fn bin(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::OpenCode => "opencode",
@@ -145,8 +179,20 @@ impl Provider {
         }
     }
 
-    /// Where the CLI is: `path` first, then the usual install folders.
+    /// Uses this file on this machine from now on, or looks for the CLI again for `None`.
+    pub fn choose(self, file: Option<PathBuf>) {
+        CHOSEN.write().unwrap_or_else(|e| e.into_inner())[self as usize] = file;
+    }
+
+    fn chosen(self) -> Option<PathBuf> {
+        CHOSEN.read().unwrap_or_else(|e| e.into_inner())[self as usize].clone()
+    }
+
+    /// Where the CLI is: the file the user chose, or `path` first and then the usual install folders.
     pub fn find(self, path: &str) -> Option<PathBuf> {
+        if let Some(file) = self.chosen() {
+            return Some(file).filter(|f| f.is_file());
+        }
         let home = std::env::home_dir().unwrap_or_default();
         std::env::split_paths(path)
             .chain([home.join(".local/bin"), home.join(format!(".{}/bin", self.bin()))])
@@ -157,7 +203,7 @@ impl Provider {
 
     /// The CLI, ready to be given its arguments.
     pub fn command(self, path: &str) -> Result<Command, String> {
-        let bin = self.find(path).ok_or_else(|| format!("{} isn't installed on this Mac.", self.name()))?;
+        let bin = self.find(path).ok_or_else(|| self.missing())?;
         let mut cmd = Command::new(bin);
         cmd.env("PATH", path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for (name, _) in std::env::vars_os() {
@@ -363,7 +409,7 @@ impl Provider {
         let mut info =
             Info { id: self, name: self.name().into(), path: self.find(path), version: None, models: vec![], problem: None };
         if info.path.is_none() {
-            info.problem = Some("Not installed".into());
+            info.problem = Some(self.chosen().map_or("Not installed".into(), |_| self.missing()));
             return info;
         }
         let version = self.output(path, &["--version"]);
@@ -377,6 +423,13 @@ impl Provider {
             Err(e) => info.problem = Some(e),
         }
         info
+    }
+
+    fn missing(self) -> String {
+        match self.chosen() {
+            Some(file) => format!("There's no file at {}. Change the path in Settings.", file.display()),
+            None => format!("{} isn't installed on this Mac.", self.name()),
+        }
     }
 
     pub fn sign_in(self) -> String {

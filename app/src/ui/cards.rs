@@ -12,7 +12,7 @@ use crate::tools::{look, proposed};
 use casper_core::store::Item;
 use casper_core::threads::Status;
 use gpui_kit::assets::IconName;
-use gpui_kit::base::SelectableText;
+use gpui_kit::base::{SelectableText, TextSelection};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
@@ -82,6 +82,16 @@ fn start(text: &str) -> Option<&str> {
     let line = text.match_indices('\n').nth(LINES - 1).map(|(at, _)| at);
     let char = text.char_indices().nth(CHARS).map(|(at, _)| at);
     line.into_iter().chain(char).min().map(|at| &text[..at])
+}
+
+/// Text that can be selected, together with the messages around it.
+fn text(id: &'static str, text: impl Into<SharedString>) -> SelectableText {
+    SelectableText::new(id, text).in_paint_order()
+}
+
+/// Whether this was the end of a drag that selected some of the text on a card, and not a click on the card.
+fn selecting(e: &ClickEvent, window: &mut Window, cx: &mut App) -> bool {
+    matches!(e, ClickEvent::Mouse(_)) && TextSelection::has_selection(window, cx)
 }
 
 impl Transcript {
@@ -162,9 +172,13 @@ impl Transcript {
         let chevron = if row.open { IconName::ChevronUp } else { IconName::ChevronDown };
         let summary = item("summary", format!("{verb} {}", l.what), false, cx)
             .aria_expanded(row.open)
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle(id, |r| r.open = !r.open, cx)))
+            .on_click(cx.listener(move |this, e, window, cx| {
+                if !selecting(e, window, cx) {
+                    this.toggle(id, |r| r.open = !r.open, cx);
+                }
+            }))
             .child(icon)
-            .child(div().flex_shrink_0().child(verb))
+            .child(div().flex_shrink_0().child(text("verb", verb)))
             .child(code(&l.what, cx).flex_1())
             .children(changes)
             .child(Icon::new(chevron).size(px(14.)).flex_shrink_0());
@@ -190,7 +204,7 @@ impl Transcript {
         let l = look(b, folder);
         let (name, input) = (b["name"].as_str().unwrap_or_default(), &b["input"]);
         if !i.open {
-            let (icon, text) = match b["allowed"].as_bool() {
+            let (icon, said) = match b["allowed"].as_bool() {
                 Some(true) => (IconName::Check, "Approved"),
                 Some(false) => (IconName::Close, "Denied"),
                 None => (IconName::Close, "Not answered"),
@@ -198,7 +212,8 @@ impl Transcript {
             let what = if name == "ExitPlanMode" { "plan" } else { &l.what };
             let line = h_flex().h(px(34.)).gap_2().px(px(9.)).text_size(px(13.)).text_color(t.muted_foreground);
             let line = line.child(Icon::new(icon).size(px(14.)).flex_shrink_0());
-            return line.child(div().flex_shrink_0().child(text)).child(code(what, cx)).into_any_element();
+            let said = div().flex_shrink_0().child(text("answer", said));
+            return line.child(said).child(code(what, cx)).into_any_element();
         }
         let hunks = if b["patch"].is_array() { Some(b["patch"].clone()) } else { proposed(b) };
         let title = match name {
@@ -249,11 +264,11 @@ impl Transcript {
             .bg(Palette::of(cx).wait_bg)
             .text_size(px(13.))
             .child(h_flex().gap_2().child(shield).child(
-                div().min_w_0().truncate().font_weight(FontWeight(550.)).child(title),
+                div().min_w_0().truncate().font_weight(FontWeight(550.)).child(text("title", title)),
             ))
             .child(what)
             .when(!extra.is_empty(), |d| d.child(code(&extra, cx).whitespace_normal()))
-            .children(why.map(|w| div().text_color(t.muted_foreground).child(w.to_string())))
+            .children(why.map(|w| div().text_color(t.muted_foreground).child(text("why", w.to_string()))))
             .child(
                 h_flex()
                     .gap_2()
@@ -294,27 +309,31 @@ impl Transcript {
             .cursor_pointer()
             .hover(|s| s.bg(t.accent))
             .text_size(px(13.))
-            .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.show(Some(id), cx))));
+            .on_click(cx.listener(move |this, e, window, cx| {
+                if !selecting(e, window, cx) {
+                    this.state.update(cx, |s, cx| s.show(Some(id), cx));
+                }
+            }));
         let status = h_flex().flex_shrink_0().gap_2().text_size(px(12.)).text_color(muted);
         let line = h_flex()
             .gap_2()
             .child(provider_icon(to.thread.provider, cx))
-            .child(div().flex_shrink_0().font_weight(FontWeight(550.)).child(model))
-            .child(div().flex_1().min_w_0().truncate().text_color(muted).child(title))
+            .child(div().flex_shrink_0().font_weight(FontWeight(550.)).child(text("model", model)))
+            .child(div().flex_1().min_w_0().truncate().text_color(muted).child(text("title", title)))
             .child(status.children(done).children(dot(to.status, cx)).child(label));
         let last = to.last.as_ref().map(|l| {
             let line = SharedString::from(l.replace('\n', " ").replace("**", ""));
-            div().pl(px(22.)).truncate().text_color(muted).child(line)
+            div().pl(px(22.)).truncate().text_color(muted).child(text("last", line))
         });
         Some(card.child(line).children(last).into_any_element())
     }
 }
 
 /// One line of code, cut where it ends.
-fn code(text: &str, cx: &App) -> Div {
-    let text = SharedString::from(text.lines().next().unwrap_or_default().to_string());
+fn code(line: &str, cx: &App) -> Div {
+    let line = line.lines().next().unwrap_or_default().to_string();
     let mono = div().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone());
-    mono.text_size(px(12.)).text_color(cx.theme().muted_foreground).child(text)
+    mono.text_size(px(12.)).text_color(cx.theme().muted_foreground).child(text("code", line))
 }
 
 #[cfg(test)]

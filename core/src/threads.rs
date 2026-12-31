@@ -1099,6 +1099,25 @@ impl Manager {
         }
     }
 
+    /// The full path of a folder, if there is one at `folder`.
+    pub async fn find_folder(&self, machine_id: Option<i64>, folder: &str) -> Res<String> {
+        let machine = {
+            let s = self.lock();
+            let id = machine_id.map_or_else(|| s.store.local_machine_id(), Ok).map_err(err)?;
+            s.store.machine(id).map_err(err)?.ok_or("This machine no longer exists.")?
+        };
+        if machine.is_local {
+            return machines::resolve_local_folder(folder);
+        }
+        let folder = machines::normalize_remote_folder(folder)?;
+        machines::resolve_remote_folder(&machine, self.path().await, &folder).await
+    }
+
+    /// What the user wrote in a thread, or to start any for `None`. The last one comes first.
+    pub fn prompts(&self, thread: Option<i64>) -> Res<Vec<String>> {
+        self.lock().store.prompts(thread).map_err(err)
+    }
+
     /// What each CLI on this machine offers.
     pub async fn providers(&self) -> Vec<Info> {
         let path = self.path().await;

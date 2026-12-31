@@ -418,6 +418,9 @@ async fn a_message_straight_to_a_model_comes_back_with_its_result() {
     assert_eq!((&opus.body["text"], &opus.body["asked"]), (&"job for opus".into(), &true.into()));
     assert!(c.find(from, "text").body["text"].as_str().unwrap().contains("<result from=\"opus\">"));
     assert_eq!(c.m.threads().unwrap().len(), 3);
+    // What the agent asked for isn't among the user's own messages.
+    assert_eq!(c.m.prompts(Some(from)).unwrap(), [ask, "the word is tangerine"]);
+    assert_eq!(c.m.prompts(None).unwrap(), [ask, "the word is tangerine"]);
 }
 
 #[tokio::test]
@@ -615,6 +618,15 @@ async fn remote_machine_probe_run_and_resume() {
     std::fs::create_dir_all(&sub).unwrap();
     let hits = c.m.complete_folder_on(Some(remote.id), &format!("{}/rem", dir.display())).await;
     assert_eq!(hits, vec![sub.to_string_lossy().to_string()]);
+
+    // Only folders that are there count, here and over ssh.
+    let full = sub.canonicalize().unwrap().to_string_lossy().to_string();
+    for on in [None, Some(remote.id)] {
+        assert_eq!(c.m.find_folder(on, &full).await, Ok(full.clone()));
+        assert!(c.m.find_folder(on, &format!("{full}/nope")).await.is_err());
+        assert!(c.m.find_folder(on, "remote-proj").await.unwrap_err().starts_with("Enter a full path"));
+    }
+    assert!(c.m.find_folder(Some(remote.id), "~").await.unwrap().ends_with("casper-remote-home"));
 
     // Run a thread on the remote machine, then simulate a disconnect/restart and resume it.
     let id = c

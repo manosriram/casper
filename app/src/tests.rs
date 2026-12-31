@@ -5,7 +5,7 @@ use crate::{menus, shortcuts, ui::Shell};
 use casper_core::agent::Provider;
 use casper_core::store::Item;
 use casper_core::threads::Status;
-use gpui_kit::base::Root;
+use gpui_kit::base::{Root, TextSelection};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Entity, KeyDownEvent, Keystroke, PlatformInput, TestAppContext, Window, point,
@@ -80,6 +80,18 @@ impl Casper<'_> {
 
     fn sees(&mut self, id: &'static str) -> bool {
         self.with(|w, _| w.try_find(id).is_some())
+    }
+
+    /// Waits until it's there.
+    fn appears(&mut self, id: &'static str) {
+        for _ in 0..500 {
+            if self.sees(id) {
+                return;
+            }
+            self.cx.executor().advance_clock(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("never appeared: {id}");
     }
 
     fn until(&mut self, what: &str, done: impl Fn(&State) -> bool) {
@@ -239,8 +251,89 @@ fn shortcuts_work_without_focus_and_preferences_are_kept(cx: &mut TestAppContext
     assert!(!c.cx.update(|cx| again.read(cx).prefs.sidebar));
     c.click("show-sidebar");
     assert!(c.sees("new-thread"));
+    let width = |c: &Casper| c.state.read_with(c.cx, |s, _| s.prefs.sidebar_width);
+    c.with(|w, cx| w.drag(point(px(241.), px(400.)), point(px(300.), px(400.)), cx));
+    assert_eq!(width(&c), 300.);
+    c.with(|w, cx| w.drag(point(px(301.), px(400.)), point(px(20.), px(400.)), cx));
+    assert_eq!(width(&c), 180., "it stays wide enough to use");
+    c.click("settings");
+    assert!(c.sees("Appearance"));
     c.command("w");
     assert!(c.cx.windows().is_empty());
+}
+
+#[gpui_kit::test]
+fn up_and_down_walk_through_earlier_messages(cx: &mut TestAppContext) {
+    let mut c = launch(folder(), cx);
+    let id = c.create("one");
+    c.status(id, Status::Idle);
+    c.show(id);
+    c.write("more");
+    c.press("enter");
+    c.until("the reply", |s| s.items.last().is_some_and(|i| i.body["text"] == "You said more"));
+    c.status(id, Status::Idle);
+    c.until("sent", |s| s.drafts.get(&Some(id)).is_none_or(|d| d.is_empty()));
+    // They're read from the database, which takes a moment.
+    for _ in 0..500 {
+        c.press("up");
+        if c.draft() == "more" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(c.draft(), "more");
+    c.press("down");
+    assert_eq!(c.draft(), "");
+
+    let start = if cfg!(target_os = "macos") { "cmd-left" } else { "home" };
+    c.write("draft");
+    c.press(start);
+    for (key, shows) in [("up", "more"), ("up", "one"), ("up", "one"), ("down", "more"), ("down", "draft")] {
+        c.press(key);
+        assert_eq!(c.draft(), shows, "after {key}");
+    }
+    c.press("down");
+    assert_eq!(c.draft(), "draft");
+    c.press(start);
+    c.press("up");
+    c.write("!");
+    c.press("up");
+    assert_eq!(c.draft(), "more!", "a changed one is a draft");
+
+    c.command("n");
+    c.appears("message");
+    for _ in 0..500 {
+        c.press("up");
+        if !c.draft().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(c.draft(), "more", "a new thread has those of all threads");
+}
+
+#[gpui_kit::test]
+fn text_on_cards_can_be_selected_without_opening_them(cx: &mut TestAppContext) {
+    let mut c = launch(folder(), cx);
+    let id = c.create("edit");
+    c.status(id, Status::Permission);
+    c.show(id);
+    c.until("the request", |s| s.asks().next().is_some());
+    let selected = |c: &mut Casper| c.with(TextSelection::selected_text);
+    c.click("approve");
+    c.status(id, Status::Idle);
+    c.until("the tool is done", |s| s.items.iter().any(|i| i.kind == "tool" && !i.open));
+    let line = c.with(|w, _| w.find("summary").bounds());
+    let at = |x: f32| point(line.origin.x + px(x), line.center().y);
+    c.with(|w, cx| w.drag(at(32.), at(200.), cx));
+    let text = selected(&mut c);
+    assert!(text.contains("dited") && text.contains("a.txt"), "{text:?}");
+    c.command("c");
+    assert_eq!(c.cx.read_from_clipboard().and_then(|i| i.text()), Some(text));
+    let open = |c: &mut Casper| c.with(|w, _| w.find("summary").expanded());
+    assert_eq!(open(&mut c), Some(false));
+    c.click("summary");
+    assert_eq!((open(&mut c), selected(&mut c)), (Some(true), String::new()));
 }
 
 /// Each CLI with a model of its fake.
@@ -397,7 +490,7 @@ fn the_first_thread_starts_from_an_empty_window(cx: &mut TestAppContext) {
     let dir = c.dir.clone();
     c.click("browse");
     c.cx.simulate_path_prompt_response(|_| Some(vec![dir]));
-    c.cx.run_until_parked();
+    c.until("picked", |s| s.folder.is_some());
     assert!(!c.sees("error") && !c.sees("folder-picker"));
     assert_eq!((c.draft(), c.order().len()), ("hello".into(), 0));
 
@@ -447,12 +540,7 @@ fn a_machine_is_added_and_gets_a_thread(cx: &mut TestAppContext) {
 
     add(&mut c, "homelab", "100.1.2.4");
     c.press("enter");
-    for _ in 0..200 {
-        if c.sees("form-error") {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    c.appears("form-error");
     assert!(c.label("form-error").contains("already exists"));
     c.press("escape");
     add(&mut c, "asleep", "offline.example");
@@ -466,11 +554,15 @@ fn a_machine_is_added_and_gets_a_thread(cx: &mut TestAppContext) {
     c.press("enter");
     c.until("picked", |s| s.here() == Some(added.id));
     c.click("folder");
-    let dir = c.dir.to_str().unwrap().to_string();
-    c.write(dir.rsplit_once('/').unwrap().0);
-    c.write("/");
-    c.write(dir.rsplit_once('/').unwrap().1);
+    let dir = c.dir.canonicalize().unwrap().to_str().unwrap().to_string();
+    c.write(&format!("{dir}/nope"));
     c.press("enter");
+    c.appears("folder-problem");
+    assert!(c.label("folder-problem").contains("on homelab"));
+    assert!(c.state.read_with(c.cx, |s, _| s.folder.is_none()));
+    (0.."/nope".len()).for_each(|_| c.press("backspace"));
+    c.press("enter");
+    c.until("the folder is picked", |s| s.folder.as_ref() == Some(&dir));
     assert!(!c.sees("folder-picker"));
     c.write("hello");
     c.press("enter");
@@ -514,6 +606,46 @@ fn settings_change_what_new_threads_start_with(cx: &mut TestAppContext) {
     assert_eq!(handles(&mut c), 4, "a CLI that's off offers nothing");
     c.click("antigravity");
     assert_eq!(handles(&mut c), 6);
+    // Another file for a CLI, which has to be a program.
+    let own = dir.join("my-opencode");
+    let fake_cli = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/bin/opencode");
+    std::os::unix::fs::symlink(fake_cli.canonicalize().unwrap(), &own).unwrap();
+    let programs = |c: &Casper| c.state.read_with(c.cx, |s, _| s.prefs.programs.clone());
+    let all = if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" };
+    c.click("path-opencode");
+    for (path, wrong) in [("opencode", "Enter a full path"), ("/no/opencode", "There's no file")] {
+        c.press(all);
+        c.write(path);
+        c.click("save-program");
+        assert!(c.label("settings-problem").starts_with(wrong), "{}", c.label("settings-problem"));
+    }
+    c.press(all);
+    c.write(dir.join("a.txt").to_str().unwrap());
+    c.press("enter");
+    assert!(c.label("settings-problem").ends_with("can be run.") && programs(&c).is_empty());
+    c.press(all);
+    c.write(own.to_str().unwrap());
+    c.press("enter");
+    assert_eq!(programs(&c), [(Provider::OpenCode, own.clone())]);
+    let path = |s: &State| {
+        let found = s.local().unwrap().providers.iter().find(|p| p.id == Provider::OpenCode);
+        found.unwrap().path.clone()
+    };
+    c.until("it's used", |s| path(s).as_ref() == Some(&own));
+    c.click("path-opencode");
+    c.click("find-program");
+    c.until("it's found again", |s| path(s).is_some_and(|p| p != own) && s.prefs.programs.is_empty());
+
+    // An integration shows its fields when asked to, or when it can't be switched on without them.
+    c.click("Integrations");
+    c.appears("fields-immich");
+    assert!(!c.sees("test"));
+    c.click("fields-immich");
+    assert!(c.sees("test"));
+    c.click("fields-immich");
+    c.click("enabled-immich");
+    assert_eq!(c.label("said"), "Enter its address first.");
+    c.click("Providers");
     c.click("claude");
 
     let again = c.cx.update(|cx| State::open(&dir, fake(), cx).unwrap());

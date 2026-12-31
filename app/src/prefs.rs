@@ -2,7 +2,7 @@
 use casper_core::agent::Provider;
 use casper_core::machines::MachineStatus;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -30,12 +30,16 @@ pub struct Prefs {
     pub size: u8,
     /// Whether the sidebar is visible.
     pub sidebar: bool,
+    /// Its width, in pixels.
+    pub sidebar_width: f32,
     /// The model new threads start with, or `None` for the last one used.
     pub start: Option<(Provider, String)>,
     /// The machine new threads start on, or `None` for this one.
     pub default_machine: Option<i64>,
     /// CLIs switched off in Settings.
     pub off: Vec<Provider>,
+    /// The files the user chose for CLIs on this machine.
+    pub programs: Vec<(Provider, PathBuf)>,
     /// Whether Live Preview opens when an agent starts a dev server.
     pub auto_preview: bool,
     /// The width of Live Preview, in pixels.
@@ -51,9 +55,11 @@ impl Default for Prefs {
             density: Density::default(),
             size: 14,
             sidebar: true,
+            sidebar_width: 240.,
             start: None,
             default_machine: None,
             off: vec![],
+            programs: vec![],
             auto_preview: true,
             preview_width: 432.,
             machines: vec![],

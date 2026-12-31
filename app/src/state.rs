@@ -3,7 +3,7 @@
 //! Every call runs on Tokio: some of the core's plain functions spawn tasks, and others block.
 use crate::mentions::Choice;
 use crate::prefs::Prefs;
-use casper_core::agent::Provider;
+use casper_core::agent::{Provider, program};
 use casper_core::machines::MachineStatus;
 use casper_core::mcp::IntegrationInfo;
 use casper_core::preview::PreviewTarget;
@@ -102,6 +102,7 @@ impl State {
         let threads = core.threads()?;
         let file = db.with_extension("json");
         let mut prefs = Prefs::load(&file);
+        prefs.programs.iter().for_each(|(cli, file)| cli.choose(Some(file.clone())));
         if prefs.machines.is_empty() {
             prefs.machines = core.machines()?.into_iter().map(not_asked_yet).collect();
         }
@@ -270,6 +271,34 @@ impl State {
     pub fn complete(&self, path: String) -> impl Future<Output = Result<Vec<String>, String>> + use<> {
         let here = self.here();
         self.call(move |core| async move { Ok(core.complete_folder_on(here, &path).await) })
+    }
+
+    /// The full path of a folder on a new thread's machine, if it's there.
+    pub fn find_folder(&self, path: String) -> impl Future<Output = Result<String, String>> + use<> {
+        let here = self.here();
+        self.call(move |core| async move { core.find_folder(here, &path).await })
+    }
+
+    /// What the user wrote in a thread, or to start any for `None`. The last one comes first.
+    pub fn prompts(&self, thread: Option<i64>) -> impl Future<Output = Result<Vec<String>, String>> + use<> {
+        self.call(move |core| async move { core.prompts(thread) })
+    }
+
+    /// Uses the file at `path` for a CLI on this machine, or looks for the CLI again for `None`.
+    pub fn choose_cli(
+        &mut self,
+        cli: Provider,
+        path: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<(), String>>, String> {
+        let file = path.map(program).transpose()?;
+        cli.choose(file.clone());
+        let change = |p: &mut Prefs| {
+            p.programs.retain(|p| p.0 != cli);
+            p.programs.extend(file.map(|f| (cli, f)));
+        };
+        self.set(change, cx);
+        Ok(self.check(self.local().map(|m| m.machine.id), cx))
     }
 
     /// Ends every agent. It returns once they've been told, as nothing runs after the quit handler.

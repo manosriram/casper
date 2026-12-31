@@ -5,8 +5,20 @@
 dev: node_modules ## Run the Tauri app with live reload
 	pnpm tauri dev
 
+# macOS takes the name and icon in the Dock and the app switcher from a bundle.
+APP = target/debug/casper.app/Contents
+
 app: ## Run the GPUI app
+ifeq ($(shell uname),Darwin)
+	cargo build -p casper-app
+	mkdir -p $(APP)/MacOS $(APP)/Resources
+	cp app/Info.plist $(APP)/
+	cp app/assets/icon.icns $(APP)/Resources/
+	ln -f target/debug/casper-app $(APP)/MacOS/casper
+	$(APP)/MacOS/casper
+else
 	cargo run -p casper-app
+endif
 
 drive: ## Run the GPUI app in the background, taking the kit driver's commands on stdin
 	GPUI_KIT_DRIVER=stdin cargo run -p casper-app --features gpui-kit/driver

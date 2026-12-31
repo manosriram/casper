@@ -292,6 +292,8 @@ fn message(text: String, s: &State, cx: &App) -> Div {
 impl Render for Transcript {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
+        // shortcut: each frame draws all of a reply that's in sight, about 4 ms for 6,500 characters. Give its blocks
+        // rows of their own if longer ones lag.
         // The gaps are the rows' own.
         let flush = StyleRefinement::default().p_0();
         let list = MessageScroller::new("messages", self.scroller.clone(), move |n, _, cx| {

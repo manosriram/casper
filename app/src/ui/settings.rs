@@ -1,7 +1,7 @@
 //! The pages of Settings.
 use super::machine_form::MachineForm;
 use super::picker::{ModelPicker, Models, machine_picker};
-use super::{button, machine_icon, off, online_dot, provider_icon};
+use super::{button, item, machine_icon, off, online_dot, provider_icon};
 use crate::mentions::{choices, name_of};
 use crate::prefs::{Density, Prefs, Theme};
 use crate::state::{Page, State, short};
@@ -11,7 +11,7 @@ use casper_core::machines::MachineStatus;
 use casper_core::mcp::IntegrationInfo;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{ButtonVariants, Toggle, ToggleGroup};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::SelectEvent;
 use gpui_kit::component::spinner::Spinner;
@@ -36,6 +36,8 @@ pub struct Settings {
     /// The machine whose Remove was clicked once.
     confirming: Option<i64>,
     start: ModelPicker,
+    /// The CLI whose path is being changed, and what's typed for it.
+    program: Option<(Provider, Entity<InputState>, Subscription)>,
     integrations: Vec<Integration>,
 }
 
@@ -46,6 +48,8 @@ struct Integration {
     user: Entity<InputState>,
     /// Emptied once it's in the Keychain, and never kept anywhere else.
     secret: Entity<InputState>,
+    /// Whether its fields show.
+    open: bool,
     busy: bool,
     said: Option<Result<SharedString, SharedString>>,
 }
@@ -86,7 +90,7 @@ impl Settings {
         })
         .detach();
         let (installing, integrations) = (vec![], vec![]);
-        Self { state, page: None, problem: None, installing, confirming: None, start, integrations }
+        Self { state, page: None, problem: None, installing, confirming: None, start, program: None, integrations }
     }
 
     fn update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -100,7 +104,7 @@ impl Settings {
             self.start.set(groups, &chosen, window, cx);
         }
         if page != self.page {
-            (self.page, self.problem, self.confirming) = (page, None, None);
+            (self.page, self.problem, self.confirming, self.program) = (page, None, None, None);
             if page == Some(Page::Integrations) {
                 self.load(window, cx);
             }
@@ -328,6 +332,68 @@ impl Settings {
 
     // ---- Providers ----
 
+    /// Shows a field for the CLI's path.
+    fn edit_program(&mut self, cli: Provider, now: String, window: &mut Window, cx: &mut Context<Self>) {
+        let hint = format!("/path/to/{}", cli.bin());
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint).default_value(now));
+        input.update(cx, |i, cx| i.focus(window, cx));
+        let events = cx.subscribe(&input, move |this, input, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::PressEnter { .. }) {
+                let path = input.read(cx).value().to_string();
+                this.choose_program(cli, Some(path), cx);
+            }
+        });
+        (self.program, self.problem) = (Some((cli, input, events)), None);
+        cx.notify();
+    }
+
+    /// Keeps the field open if there's no program at `path`. Without one, casper looks for the CLI itself.
+    fn choose_program(&mut self, cli: Provider, path: Option<String>, cx: &mut Context<Self>) {
+        match self.state.update(cx, |s, cx| s.choose_cli(cli, path.as_deref(), cx)) {
+            Ok(checked) => {
+                (self.program, self.problem) = (None, None);
+                self.attempt(checked, cx);
+            }
+            Err(e) => self.problem = Some(e.into()),
+        }
+        cx.notify();
+    }
+
+    fn browse_program(&mut self, cli: Provider, cx: &mut Context<Self>) {
+        let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.choose_program(cli, Some(path.to_string_lossy().into_owned()), cx);
+            });
+        })
+        .detach();
+    }
+
+    fn program(&self, cli: Provider, input: &Entity<InputState>, own: bool, cx: &Context<Self>) -> Div {
+        let field = Input::new(input).small().aria_label(format!("Path of {}", cli.name()));
+        let cancel = cx.listener(|this, _: &Escape, _, cx| {
+            (this.program, this.problem) = (None, None);
+            cx.notify();
+        });
+        let browse = button("browse-program").outline().small().label("Browse…");
+        let browse = browse.on_click(cx.listener(move |this, _, _, cx| this.browse_program(cli, cx)));
+        let typed = input.clone();
+        let save = button("save-program").primary().small().label("Save");
+        let save = save.on_click(cx.listener(move |this, _, _, cx| {
+            let path = typed.read(cx).value().to_string();
+            this.choose_program(cli, Some(path), cx);
+        }));
+        let reset = own.then(|| {
+            let reset = button("find-program").ghost().small().label("Find it for me");
+            reset.on_click(cx.listener(move |this, _, _, cx| this.choose_program(cli, None, cx)))
+        });
+        let field = div().flex_1().min_w_0().on_action(cancel).child(field);
+        h_flex().pl(px(28.)).pb_3().gap_2().child(field).child(browse).child(save).children(reset)
+    }
+
     fn providers(&self, s: &State, cx: &Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let all = s.local().map_or(&[][..], |m| &m.providers);
@@ -345,10 +411,23 @@ impl Settings {
             let version = div().text_size(px(12.)).text_color(muted).children(p.version.clone());
             let name = h_flex().gap_1p5().text_size(px(14.)).child(p.name.clone()).child(version);
             let about = div().text_size(px(12.)).text_color(colour).child(about);
-            let path = p.path.as_ref().map(|path| {
-                let path = div().min_w_0().truncate().child(short(&path.to_string_lossy()));
+            let own = s.prefs.programs.iter().find(|p| p.0 == id).map(|p| &p.1);
+            let path = own.or(p.path.as_ref()).map(|path| path.to_string_lossy().into_owned());
+            let shown = path.as_ref().map(|path| {
+                let path = div().min_w_0().truncate().child(short(path));
                 path.font_family(cx.theme().mono_font_family.clone()).text_size(px(12.)).text_color(muted)
             });
+            let editing = self.program.as_ref().filter(|e| e.0 == id);
+            let form = editing.map(|(_, input, _)| self.program(id, input, own.is_some(), cx));
+            let edit = button(SharedString::from(format!("path-{}", id.id()))).ghost().small();
+            let edit = edit.label("Change path").toggled(editing.is_some());
+            let edit = edit.accessibility_label(format!("Change the path of {}", p.name));
+            let edit = edit.on_click(cx.listener(move |this, _, window, cx| {
+                match this.program.take().filter(|e| e.0 == id) {
+                    Some(_) => cx.notify(),
+                    None => this.edit_program(id, path.clone().unwrap_or_default(), window, cx),
+                }
+            }));
             let switch = Switch::new(id.id()).cursor_pointer().color(cx.theme().success).checked(on);
             let switch = switch.accessibility_label(format!("Use {}", p.name));
             let switch = switch.on_change(cx.listener(move |this, on: &bool, _, cx| {
@@ -360,15 +439,15 @@ impl Settings {
                     }
                 });
             }));
-            h_flex()
+            let line = h_flex()
                 .min_h(px(64.))
                 .gap_3()
-                .border_t_1()
-                .border_color(cx.theme().border)
                 .child(provider_icon(id, cx).size_4())
                 .child(v_flex().flex_1().min_w(px(170.)).child(name).child(about))
-                .children(path)
-                .child(switch)
+                .children(shown)
+                .child(edit)
+                .child(switch);
+            v_flex().border_t_1().border_color(cx.theme().border).child(line).children(form)
         }))
     }
 
@@ -398,8 +477,13 @@ impl Settings {
         if i.busy {
             return;
         }
-        (i.busy, i.said) = (true, None);
         let typed = |input: &Entity<InputState>, cx: &App| input.read(cx).value().trim().to_string();
+        if on && typed(&i.url, cx).is_empty() {
+            (i.open, i.said) = (true, Some(Err("Enter its address first.".into())));
+            i.url.update(cx, |u, cx| u.focus(window, cx));
+            return cx.notify();
+        }
+        (i.busy, i.said) = (true, None);
         let (id, secret) = (i.info.id.clone(), Some(typed(&i.secret, cx)).filter(|s| !s.is_empty()));
         let info = IntegrationInfo { enabled: on, url: typed(&i.url, cx), user: typed(&i.user, cx), ..i.info.clone() };
         let saved = self.state.read(cx).save_integration(info, secret);
@@ -448,7 +532,19 @@ impl Settings {
         let user = backrest.then(|| field("Username (optional)", &i.user));
         let secret = field(if backrest { "Password (optional)" } else { "API key" }, &i.secret);
         let enabled = info.enabled;
-        let switch = Switch::new("enabled").color(cx.theme().success).checked(enabled).disabled(i.busy);
+        let address = if info.url.is_empty() { "Not set up".into() } else { info.url.clone() };
+        let chevron = if i.open { IconName::ChevronDown } else { IconName::ChevronRight };
+        let id = |part: &str| SharedString::from(format!("{part}-{}", info.id));
+        let head = item(id("fields"), format!("{}, {address}", info.name), false, cx)
+            .aria_expanded(i.open)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.integrations[n].open = !this.integrations[n].open;
+                cx.notify();
+            }))
+            .child(Icon::new(chevron).size(px(14.)).flex_shrink_0())
+            .child(div().flex_shrink_0().text_size(px(14.)).text_color(cx.theme().foreground).child(info.name.clone()))
+            .child(div().min_w_0().truncate().text_size(px(12.)).child(address));
+        let switch = Switch::new(id("enabled")).color(cx.theme().success).checked(enabled).disabled(i.busy);
         let switch = switch.accessibility_label(format!("Enable {}", info.name));
         let switch = switch.when(!i.busy, |s| s.cursor_pointer());
         let switch = switch.on_change(cx.listener(move |this, on: &bool, window, cx| {
@@ -469,12 +565,16 @@ impl Settings {
         v_flex()
             .id(SharedString::from(&info.id))
             .test_support()
-            .gap_3()
-            .pb_4()
-            .child(row(info.name.clone(), Some(info.description.clone().into()), cx).pb_0().child(switch))
-            .child(field("Address", &i.url))
-            .child(h_flex().gap_3().children(user).child(secret))
-            .child(h_flex().gap_2().child(save).child(test).children(said))
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(h_flex().h(px(48.)).gap_3().child(div().flex_1().min_w_0().child(head)).child(switch))
+            .when(i.open, |d| {
+                let fields = v_flex().gap_3().pl(px(32.)).pt_1().pb_4();
+                let fields = fields.child(div().text_color(muted).child(info.description.clone()));
+                let fields = fields.child(field("Address", &i.url));
+                let fields = fields.child(h_flex().gap_3().children(user).child(secret));
+                d.child(fields.child(h_flex().gap_2().child(save).child(test).children(said)))
+            })
     }
 
     fn about(&self, cx: &Context<Self>) -> Div {
@@ -500,7 +600,7 @@ impl Integration {
         let hint = if info.has_secret { "Saved in Keychain, leave blank to keep" } else { "Enter secret" };
         let (url, user) = (field(port, &info.url, false), field("admin", &info.user, false));
         let secret = field(hint, "", true);
-        Self { info, url, user, secret, busy: false, said: None }
+        Self { info, url, user, secret, open: false, busy: false, said: None }
     }
 }
 

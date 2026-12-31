@@ -54,6 +54,12 @@ pub struct Composer {
     picker: ModelPicker,
     /// The list of folders, while it's open.
     folders: Option<(Entity<FolderPicker>, Subscription)>,
+    /// What was sent before, last one first.
+    past: Vec<String>,
+    /// Which of them shows, and how it reads there. Once it's changed, it's a draft like any other.
+    shown: Option<(usize, SharedString)>,
+    /// The draft that it replaced.
+    kept: String,
 }
 
 /// What the message goes to if it names nobody: the open thread's model, or the one a new thread starts with.
@@ -227,6 +233,9 @@ impl Composer {
             sending: vec![],
             picker,
             folders: None,
+            past: vec![],
+            shown: None,
+            kept: String::new(),
         };
         this.load(window, cx);
         this
@@ -244,7 +253,9 @@ impl Composer {
         self.thread = s.current;
         let draft = with_pills(s, s.drafts.get(&s.current).map_or("", |d| d));
         (self.typed, self.dismissed, self.error, self.folders) = (None, None, None, None);
+        (self.past, self.shown) = (vec![], None);
         self.fill(draft, window, cx);
+        self.remember(cx);
         let hint = match self.thread {
             Some(_) => "Reply, or type @ for a model or machine",
             None => "What should the agent do?",
@@ -308,13 +319,55 @@ impl Composer {
         cx.notify();
     }
 
-    fn step(&mut self, back: bool, cx: &mut Context<Self>) {
-        if let Some(t) = &mut self.typed {
-            let n = t.hits.len();
-            t.active = (t.active + if back { n - 1 } else { 1 }) % n;
-            cx.stop_propagation();
-            cx.notify();
+    /// Up and Down walk through the suggestions, or else through what was sent before.
+    fn step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = &mut self.typed else { return self.recall(back, window, cx) };
+        let n = t.hits.len();
+        t.active = (t.active + if back { n - 1 } else { 1 }) % n;
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn remember(&self, cx: &mut Context<Self>) {
+        let (thread, past) = (self.thread, self.state.read(cx).prompts(self.thread));
+        cx.spawn(async move |this, cx| {
+            let past = past.await;
+            this.update(cx, |this, _| match past {
+                Ok(past) if this.thread == thread => this.past = past,
+                Ok(_) => {}
+                Err(e) => eprintln!("casper: {e}"),
+            })
+        })
+        .detach();
+    }
+
+    /// Shows an earlier message, or a later one and in the end the draft. Inside a text, the keys move the cursor.
+    fn recall(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let i = self.input.read(cx);
+        let (text, at) = (i.value(), i.cursor());
+        let shown = self.shown.as_ref().filter(|s| s.1 == text).map(|s| s.0);
+        if !i.selected_range().is_empty() || i.is_composing() || !(at == 0 || shown.is_some() && at == text.len()) {
+            return;
         }
+        let next = match (shown, back) {
+            (None, true) => Some(0),
+            (Some(n), true) => Some(n + 1),
+            (Some(n), false) => n.checked_sub(1),
+            (None, false) => return,
+        };
+        cx.stop_propagation();
+        let new = match next {
+            Some(n) => match self.past.get(n) {
+                Some(past) => past.clone(),
+                None => return,
+            },
+            None => std::mem::take(&mut self.kept),
+        };
+        if shown.is_none() {
+            self.kept = text.to_string();
+        }
+        self.fill(with_pills(self.state.read(cx), &new), window, cx);
+        self.shown = next.map(|n| (n, self.input.read(cx).value()));
     }
 
     /// Puts the active suggestion in, as a pill.
@@ -355,8 +408,11 @@ impl Composer {
     }
 
     fn go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((folders, _)) = &self.folders {
-            folders.clone().update(cx, |f, cx| f.take(cx));
+        // It goes out when the folder being typed turns out to be there.
+        if let Some((folders, _)) = &self.folders
+            && folders.clone().update(cx, |f, cx| f.take(cx))
+        {
+            return;
         }
         let text = self.input.read(cx).value().to_string();
         let s = self.state.read(cx);
@@ -412,6 +468,7 @@ impl Composer {
                         this.state.update(cx, |s, _| drop(s.drafts.remove(&thread)));
                         if here {
                             this.fill(InputContent::new(""), window, cx);
+                            this.remember(cx);
                         }
                         // Not if the user went elsewhere meanwhile.
                         if let Some(new) = new.filter(|_| here && !this.hidden) {
@@ -428,9 +485,12 @@ impl Composer {
     /// Opens the list of folders for a new thread.
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let folders = cx.new(|cx| FolderPicker::new(self.state.clone(), window, cx));
-        let done = cx.subscribe_in(&folders, window, |this, _, _: &DismissEvent, window, cx| {
+        let done = cx.subscribe_in(&folders, window, |this, folders, _: &DismissEvent, window, cx| {
             (this.folders, this.error) = (None, None);
             this.input.update(cx, |i, cx| i.focus(window, cx));
+            if folders.read(cx).send {
+                this.go(window, cx);
+            }
             cx.notify();
         });
         self.folders = Some((folders, done));
@@ -569,8 +629,8 @@ impl Render for Composer {
         let message = message.when(new, |d| d.min_h(px(88.)).pt_2()).child(input);
         // Only here: the lists in the bar and below have keys of their own.
         let message = message
-            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(false, cx)))
-            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(true, cx)))
+            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| this.step(false, window, cx)))
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| this.step(true, window, cx)))
             .capture_action(cx.listener(|this, _: &Enter, window, cx| {
                 if this.typed.as_ref().is_some_and(|t| !(t.whole && t.active == 0)) {
                     this.pick(window, cx);

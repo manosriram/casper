@@ -7,6 +7,7 @@ use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
+use std::time::Duration;
 
 /// Tells that it's done, whether or not a folder was picked.
 pub struct FolderPicker {
@@ -18,6 +19,10 @@ pub struct FolderPicker {
     asked: Option<Task<()>>,
     active: usize,
     problem: Option<SharedString>,
+    /// Looks whether the picked folder is there. Typing drops it.
+    checking: Option<Task<()>>,
+    /// Whether the message goes out once the folder turned out to be there.
+    pub send: bool,
     scroll: ScrollHandle,
 }
 
@@ -65,7 +70,8 @@ impl FolderPicker {
         })
         .detach();
         let scroll = ScrollHandle::new();
-        let mut this = Self { state, input, inside: vec![], asked: None, active: 0, problem: None, scroll };
+        let (inside, asked, checking, problem) = (vec![], None, None, None);
+        let mut this = Self { state, input, inside, asked, active: 0, problem, checking, send: false, scroll };
         this.look(cx);
         this
     }
@@ -75,9 +81,12 @@ impl FolderPicker {
     }
 
     fn look(&mut self, cx: &mut Context<Self>) {
-        (self.active, self.problem) = (0, None);
-        let found = self.state.read(cx).complete(self.input.read(cx).value().to_string());
+        (self.active, self.problem, self.checking, self.send) = (0, None, None, false);
+        let path = self.input.read(cx).value().to_string();
         self.asked = Some(cx.spawn(async move |this, cx| {
+            // Each question can be an SSH command, so one for every key would be too many.
+            cx.background_executor().timer(Duration::from_millis(120)).await;
+            let Ok(found) = this.read_with(cx, |this, cx| this.state.read(cx).complete(path)) else { return };
             let found = found.await;
             let _ = this.update(cx, |this, cx| {
                 this.asked = None;
@@ -91,21 +100,39 @@ impl FolderPicker {
         cx.notify();
     }
 
+    /// Takes a folder, unless it isn't there.
     fn pick(&mut self, path: String, cx: &mut Context<Self>) {
-        self.state.update(cx, |s, cx| {
-            s.folder = Some(path);
-            cx.notify();
-        });
-        cx.emit(DismissEvent);
+        self.problem = None;
+        let found = self.state.read(cx).find_folder(path);
+        self.checking = Some(cx.spawn(async move |this, cx| {
+            let found = found.await;
+            let _ = this.update(cx, |this, cx| {
+                this.checking = None;
+                match found {
+                    Ok(path) => {
+                        this.state.update(cx, |s, cx| {
+                            s.folder = Some(path);
+                            cx.notify();
+                        });
+                        cx.emit(DismissEvent);
+                    }
+                    Err(e) => {
+                        (this.problem, this.send) = (Some(e.into()), false);
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+        cx.notify();
     }
 
-    /// Takes the path if one is being typed, so that Send doesn't ignore it.
-    pub fn take(&mut self, cx: &mut Context<Self>) {
-        if self.input.read(cx).value().trim().starts_with(['/', '~'])
-            && let Some(row) = self.rows(cx).get(self.active)
-        {
-            self.pick(row.0.clone(), cx);
-        }
+    /// Takes the path if one is being typed, so that Send doesn't ignore it. Returns whether there was one.
+    pub fn take(&mut self, cx: &mut Context<Self>) -> bool {
+        let typed = self.input.read(cx).value().trim().starts_with(['/', '~']);
+        let Some(row) = self.rows(cx).into_iter().nth(self.active).filter(|_| typed) else { return false };
+        self.send = true;
+        self.pick(row.0, cx);
+        true
     }
 
     /// Goes on inside a folder.
@@ -216,8 +243,13 @@ impl Render for FolderPicker {
             let alert = div().id("folder-problem").test_support().role(Role::Alert).aria_label(e.clone()).px_3();
             alert.text_size(px(12.)).text_color(cx.theme().danger).child(e)
         });
-        let loading = (self.asked.is_some() && rows.is_empty()).then(|| {
-            div().px_3().text_size(px(12.)).text_color(cx.theme().muted_foreground).child("Loading folders…")
+        let loading = match (&self.checking, &self.asked) {
+            (Some(_), _) => Some("Checking the folder…"),
+            (_, Some(_)) if rows.is_empty() => Some("Loading folders…"),
+            _ => None,
+        };
+        let loading = loading.map(|text| {
+            div().px_3().text_size(px(12.)).text_color(cx.theme().muted_foreground).child(text)
         });
         let list = v_flex().id("folders").role(Role::ListBox).aria_label("Folders").max_h(px(224.));
         let list = list.overflow_y_scroll().track_scroll(&self.scroll);
@@ -227,7 +259,8 @@ impl Render for FolderPicker {
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.walk(false, cx)))
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.walk(true, cx)))
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| this.tab(window, cx)))
-            .capture_action(cx.listener(|_, _: &Escape, _, cx| {
+            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                (this.checking, this.send) = (None, false);
                 cx.stop_propagation();
                 cx.emit(DismissEvent);
             }))

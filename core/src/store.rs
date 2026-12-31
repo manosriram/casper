@@ -278,6 +278,19 @@ impl Store {
         Ok(())
     }
 
+    /// What the user wrote in a thread, or in all but the linked ones for `None`. The last one comes first.
+    pub fn prompts(&self, thread: Option<i64>) -> Result<Vec<String>> {
+        self.0
+            .prepare(
+                "SELECT i.body->>'text' AS text FROM items i JOIN threads t ON t.id = i.thread
+                WHERE (i.kind = 'user' OR i.kind = 'handoff' AND NOT coalesce(i.body->>'asked', 0))
+                    AND CASE WHEN ?1 IS NULL THEN t.parent IS NULL ELSE t.id = ?1 END
+                GROUP BY text ORDER BY max(i.id) DESC LIMIT 100",
+            )?
+            .query_map([thread], |r| r.get(0))?
+            .collect()
+    }
+
     pub fn items(&self, thread: i64) -> Result<Vec<Item>> {
         self.0
             .prepare("SELECT id, kind, open, body FROM items WHERE thread = ?1 ORDER BY id")?
