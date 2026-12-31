@@ -1,22 +1,13 @@
-mod acp;
-pub mod agent;
-mod claude;
-pub mod machines;
-pub mod mcp;
-pub mod preview;
-pub mod store;
-pub mod threads;
-
-use agent::{Info, Provider};
-use machines::MachineStatus;
-use mcp::IntegrationInfo;
-use preview::{PreviewCapabilities, PreviewTarget};
-use store::Machine;
+use casper_core::agent::{Info, Provider};
+use casper_core::machines::MachineStatus;
+use casper_core::mcp::IntegrationInfo;
+use casper_core::preview::{PreviewCapabilities, PreviewTarget};
+use casper_core::store::{Machine, Store};
+use casper_core::threads::{Manager, Summary, Target, Update};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::{Emitter, Manager as _, RunEvent, State};
-use threads::{Manager, Summary, Target, Update};
 
 type App<'a> = State<'a, Arc<Manager>>;
 
@@ -188,7 +179,7 @@ pub fn run() {
             let file = if cfg!(debug_assertions) { "casper-dev.db" } else { "casper.db" };
             let handle = app.handle().clone();
             let manager = Manager::new(
-                store::Store::open(&dir.join(file))?,
+                Store::open(&dir.join(file))?,
                 None,
                 Box::new(move |s| drop(handle.emit("thread", s))),
             );

@@ -1,8 +1,8 @@
 //! Runs the backend against the fake CLIs in `tests/bin`, and against the real ones with `cargo test -- --ignored`.
 
-use casper_lib::agent::Provider;
-use casper_lib::store::{Item, Store};
-use casper_lib::threads::{Manager, Status, Target, Update};
+use casper_core::agent::Provider;
+use casper_core::store::{Item, Store};
+use casper_core::threads::{Manager, Status, Target, Update};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -488,7 +488,7 @@ async fn real(provider: Provider, model: &str) {
 
 #[test]
 fn folder_completions() {
-    use casper_lib::threads::complete_folder;
+    use casper_core::threads::complete_folder;
 
     let root = complete_folder("");
     assert!(!root.is_empty());
@@ -579,7 +579,7 @@ async fn remote_machine_probe_run_and_resume() {
 
 #[tokio::test]
 async fn mcp_server_auth_and_backrest_tool() {
-    use casper_lib::mcp::{IntegrationConfig, McpServer};
+    use casper_core::mcp::{IntegrationConfig, McpServer};
     use std::collections::HashMap;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
