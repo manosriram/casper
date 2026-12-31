@@ -2,10 +2,10 @@
 use super::transcript::Transcript;
 use super::{machine_icon, provider_icon};
 use crate::mentions::{Choice, Piece, choices, find, mentions, name_of, pieces, providers, tidy, typing};
-use crate::state::{Change, State};
+use crate::state::{Change, State, short};
 use crate::theme::Palette;
 use casper_core::agent::Provider;
-use casper_core::threads::Status;
+use casper_core::threads::{Status, Summary};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{
@@ -17,6 +17,7 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
 use std::ops::Range;
+use std::pin::Pin;
 
 /// Something `@` can name.
 #[derive(Clone, PartialEq)]
@@ -38,9 +39,8 @@ struct Typed {
 /// A row of the model list.
 #[derive(Clone, PartialEq)]
 struct Model {
-    id: String,
+    id: (Provider, String),
     name: SharedString,
-    provider: Provider,
     /// All it can be found by.
     names: String,
 }
@@ -48,10 +48,10 @@ struct Model {
 type Models = SearchableVec<SearchableGroup<Model>>;
 
 impl SearchableListItem for Model {
-    type Value = String;
+    type Value = (Provider, String);
 
     fn title(&self) -> SharedString {
-        format!("{} · {}", self.provider.name(), self.name).into()
+        format!("{} · {}", self.id.0.name(), self.name).into()
     }
 
     fn display_title(&self) -> Option<AnyElement> {
@@ -60,10 +60,10 @@ impl SearchableListItem for Model {
 
     fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let name = div().min_w_0().truncate().child(self.name.clone());
-        h_flex().gap_2().text_size(px(13.)).child(provider_icon(self.provider, cx)).child(name)
+        h_flex().gap_2().text_size(px(13.)).child(provider_icon(self.id.0, cx)).child(name)
     }
 
-    fn value(&self) -> &String {
+    fn value(&self) -> &Self::Value {
         &self.id
     }
 
@@ -76,17 +76,33 @@ pub struct Composer {
     state: Entity<State>,
     transcript: Entity<Transcript>,
     input: Entity<TextareaState>,
-    /// The thread whose draft is in `input`.
+    /// The thread whose draft is in `input`, or `None` for New Thread's.
     thread: Option<i64>,
+    /// Whether Settings hides this.
+    hidden: bool,
     typed: Option<Typed>,
     /// Where Escape closed the list.
     dismissed: Option<Range<usize>>,
     error: Option<SharedString>,
     /// The threads whose message is on its way.
-    sending: Vec<i64>,
+    sending: Vec<Option<i64>>,
     picker: Entity<SelectState<Models>>,
     /// What's in the picker.
     models: Vec<(SharedString, Vec<Model>)>,
+}
+
+/// What the message goes to if it names nobody: the open thread's model, or the one a new thread starts with.
+/// That's the chosen one, else the last one used, else the first there is.
+fn own(s: &State) -> Option<(Provider, String, i64)> {
+    if s.current.is_some() {
+        return s.thread().map(|t| (t.thread.provider, t.thread.model.clone(), t.thread.machine_id));
+    }
+    let all = choices(&s.prefs.machines, None);
+    let usable = |provider, model: &str| all.iter().find(|c| c.is(provider, model));
+    let chosen = s.model.as_ref().and_then(|m| usable(m.0, &m.1));
+    let last = || s.threads.first().and_then(|t| usable(t.thread.provider, &t.thread.model));
+    let start = chosen.or_else(last).or(all.first())?;
+    Some((start.provider, start.model.clone(), s.local()?.machine.id))
 }
 
 /// Who gets the message.
@@ -99,14 +115,15 @@ struct Route {
 
 impl Route {
     fn of(s: &State, text: &str) -> Self {
-        let Some(t) = s.thread().map(|t| &t.thread) else { return Self { to: vec![], starts: true } };
-        let (own, here) = ((t.provider, t.model.as_str()), t.machine_id);
+        let Some((provider, model, here)) = own(s) else { return Self { to: vec![], starts: true } };
+        let own = (provider, model.as_str());
         let mut to = mentions(&s.prefs.machines, text, Some(own), Some(here));
         let first = to.first().is_some_and(|c| c.is(own.0, own.1) && c.on.as_ref().is_none_or(|m| m.0 == here));
         if first {
             to.remove(0);
         }
-        Self { starts: first || to.is_empty(), to }
+        // A new thread starts with its own model, whoever is named.
+        Self { starts: first || to.is_empty() || s.current.is_none(), to }
     }
 
     fn describe(&self) -> String {
@@ -193,8 +210,7 @@ impl Composer {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            let hint = "Reply, or type @ for a model or machine";
-            TextareaState::new(window, cx).placeholder(hint).submit_on_enter(true).auto_grow(1, 9)
+            TextareaState::new(window, cx).submit_on_enter(true).auto_grow(1, 9)
         });
         let picker = cx.new(|cx| SelectState::new(Models::new(vec![]), None, window, cx).searchable(true));
         cx.observe(&input, |this, _, cx| this.look(cx)).detach();
@@ -208,14 +224,28 @@ impl Composer {
         })
         .detach();
         cx.subscribe_in(&state, window, |this, _, _: &Change, window, cx| this.switch(window, cx)).detach();
-        cx.observe_in(&state, window, |this, _, window, cx| this.offer(window, cx)).detach();
+        cx.observe_in(&state, window, |this, state, window, cx| {
+            let hidden = state.read(cx).settings.is_some();
+            if this.hidden && !hidden {
+                this.input.update(cx, |i, cx| i.focus(window, cx));
+            }
+            this.hidden = hidden;
+            this.offer(window, cx);
+        })
+        .detach();
         // It says when a model couldn't be set, and then the old one is right again.
         cx.observe_in(&transcript, window, |this, _, window, cx| this.offer(window, cx)).detach();
         cx.subscribe(&picker, |this, _, e: &SelectEvent<Models>, cx| {
             let SelectEvent::Confirm(Some(model)) = e else { return };
             let s = this.state.read(cx);
-            if let Some(t) = s.thread().filter(|t| t.thread.model != *model) {
-                let set = s.set_model(t.thread.id, model.clone());
+            if s.current.is_none() {
+                let model = Some(model.clone());
+                this.state.update(cx, |s, cx| {
+                    s.model = model;
+                    cx.notify();
+                });
+            } else if let Some(t) = s.thread().filter(|t| t.thread.model != model.1) {
+                let set = s.set_model(t.thread.id, model.1.clone());
                 this.transcript.update(cx, |t, cx| t.attempt(set, cx));
             }
         })
@@ -225,6 +255,7 @@ impl Composer {
             transcript,
             input,
             thread: None,
+            hidden: false,
             typed: None,
             dismissed: None,
             error: None,
@@ -232,23 +263,31 @@ impl Composer {
             picker,
             models: vec![],
         };
-        this.switch(window, cx);
+        this.load(window, cx);
         this
     }
 
     /// Brings the draft of the thread that's open now.
     fn switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let s = self.state.read(cx);
-        if s.current == self.thread {
-            return;
+        if self.state.read(cx).current != self.thread {
+            self.load(window, cx);
         }
+    }
+
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let s = self.state.read(cx);
         self.thread = s.current;
         let draft = with_pills(s, s.drafts.get(&s.current).map_or("", |d| d));
         (self.typed, self.dismissed, self.error) = (None, None, None);
         self.fill(draft, window, cx);
-        if self.thread.is_some() {
-            self.input.update(cx, |i, cx| i.focus(window, cx));
-        }
+        let hint = match self.thread {
+            Some(_) => "Reply, or type @ for a model or machine",
+            None => "What should the agent do?",
+        };
+        self.input.update(cx, |i, cx| {
+            i.set_placeholder(hint, window, cx);
+            i.focus(window, cx);
+        });
         self.offer(window, cx);
     }
 
@@ -260,18 +299,19 @@ impl Composer {
         });
     }
 
-    /// Lists the models this thread can have: a conversation can't move to another CLI.
+    /// Lists the models this thread can have. A conversation can't move to another CLI, but a new one can
+    /// start with any.
     fn offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.state.read(cx);
-        let Some(t) = s.thread().map(|t| &t.thread) else { return };
-        let (provider, here) = (t.provider, Some(t.machine_id));
+        let Some((provider, model, here)) = own(s) else { return };
         let row = |c: &Choice| Model {
-            id: c.model.clone(),
+            id: (c.provider, c.model.clone()),
             name: c.name.clone().into(),
-            provider,
             names: [&c.name, &c.handle, &c.model, c.alias.as_ref().unwrap_or(&c.name)].map(|n| tidy(n)).join(" "),
         };
-        let all: Vec<_> = choices(&s.prefs.machines, here).into_iter().filter(|c| c.provider == provider).collect();
+        let any = s.current.is_none();
+        let mut all = choices(&s.prefs.machines, Some(here));
+        all.retain(|c| any || c.provider == provider);
         let mut recent: Vec<Model> = vec![];
         for t in &s.threads {
             let used = all.iter().find(|c| c.is(t.thread.provider, &t.thread.model)).map(row);
@@ -280,10 +320,17 @@ impl Composer {
             }
         }
         // Older threads have a model's short name.
-        let model = all.iter().find(|c| c.is(provider, &t.model)).map_or(&t.model, |c| &c.model).clone();
-        let rows = all.iter().map(row).collect();
-        let groups = [(SharedString::from("Recent"), recent), (SharedString::from(provider.name()), rows)];
-        let groups: Vec<_> = groups.into_iter().filter(|g| !g.1.is_empty()).collect();
+        let model = all.iter().find(|c| c.is(provider, &model)).map_or(model, |c| c.model.clone());
+        let model = (provider, model);
+        let mut groups = vec![(SharedString::from("Recent"), recent)];
+        for c in &all {
+            let cli = SharedString::from(c.provider.name());
+            match groups.last_mut().filter(|g| g.0 == cli) {
+                Some(g) => g.1.push(row(c)),
+                None => groups.push((cli, vec![row(c)])),
+            }
+        }
+        groups.retain(|g| !g.1.is_empty());
         let new = groups != self.models;
         if new {
             self.models = groups.clone();
@@ -362,11 +409,12 @@ impl Composer {
     }
 
     fn sending(&self) -> bool {
-        self.thread.is_some_and(|id| self.sending.contains(&id))
+        self.sending.contains(&self.thread)
     }
 
     fn can_send(&self, text: &str, route: &Route, cx: &App) -> bool {
-        let busy = self.state.read(cx).thread().is_none_or(|t| t.status != Status::Idle);
+        let s = self.state.read(cx);
+        let busy = self.thread.is_some() && s.thread().is_none_or(|t| t.status != Status::Idle);
         !self.sending() && !text.trim().is_empty() && !(busy && route.starts)
     }
 
@@ -374,37 +422,61 @@ impl Composer {
         let text = self.input.read(cx).value().to_string();
         let s = self.state.read(cx);
         let route = Route::of(s, &text);
-        let (Some(id), true) = (self.thread, self.can_send(&text, &route, cx)) else { return };
+        if !self.can_send(&text, &route, cx) {
+            return;
+        }
+        let (thread, own) = (self.thread, own(s));
         let (machines, here) = (&s.prefs.machines, s.thread().map(|t| t.thread.machine_id));
         let says = |p: &Piece| matches!(p, Piece::Text(t) if !t.trim().is_empty());
         if !pieces(machines, &text, here).iter().any(|p| says(&p.1)) {
-            let own = s.thread().map(|t| name_of(machines, t.thread.provider, &t.thread.model));
+            let own = own.map(|o| name_of(machines, o.0, &o.1));
             let who = if route.starts { own } else { route.to.first().map(|c| c.name.clone()) };
             self.error = Some(format!("Add what {} should do.", who.unwrap_or_default()).into());
             return cx.notify();
         }
-        let sent: std::pin::Pin<Box<dyn Future<Output = Result<(), String>>>> = if route.starts {
-            Box::pin(s.send(id, text, &route.to))
-        } else {
-            Box::pin(s.hand_over(id, &route.to, text))
+        let sent: Pin<Box<dyn Future<Output = Result<Option<Summary>, String>>>> = match thread {
+            Some(id) if route.starts => {
+                let sent = s.send(id, text, &route.to);
+                Box::pin(async { sent.await.map(|()| None) })
+            }
+            Some(id) => {
+                let sent = s.hand_over(id, &route.to, text);
+                Box::pin(async { sent.await.map(|()| None) })
+            }
+            None => {
+                let Some((provider, model, _)) = own else {
+                    self.error = Some("No model is ready. Is one of the CLIs installed and signed in?".into());
+                    return cx.notify();
+                };
+                let Some(folder) = s.folder().cloned() else {
+                    self.error = Some("Choose the folder to work in.".into());
+                    return self.choose_folder(cx);
+                };
+                let created = s.create(folder, (provider, model), text, &route.to);
+                Box::pin(async { created.await.map(Some) })
+            }
         };
-        self.sending.push(id);
+        self.sending.push(thread);
         self.error = None;
         self.transcript.update(cx, |t, cx| t.follow(cx));
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let sent = sent.await;
             this.update_in(cx, |this, window, cx| {
-                this.sending.retain(|t| *t != id);
-                let here = this.thread == Some(id);
+                this.sending.retain(|t| *t != thread);
+                let here = this.thread == thread;
                 match sent {
                     // The draft is kept if it wasn't sent.
                     Err(e) if here => this.error = Some(e.into()),
                     Err(e) => eprintln!("casper: {e}"),
-                    Ok(()) => {
-                        this.state.update(cx, |s, _| drop(s.drafts.remove(&Some(id))));
+                    Ok(new) => {
+                        this.state.update(cx, |s, _| drop(s.drafts.remove(&thread)));
                         if here {
                             this.fill(InputContent::new(""), window, cx);
+                        }
+                        // Not if the user went elsewhere meanwhile.
+                        if let Some(new) = new.filter(|_| here && !this.hidden) {
+                            this.state.update(cx, |s, cx| s.created(new, cx));
                         }
                     }
                 }
@@ -412,6 +484,31 @@ impl Composer {
             })
         })
         .detach();
+    }
+
+    /// Asks for a new thread's folder.
+    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        let options = PathPromptOptions { files: false, directories: true, multiple: false, prompt: None };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            let Ok(chosen) = chosen.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                match chosen {
+                    Ok(paths) => {
+                        let Some(path) = paths.and_then(|p| p.into_iter().next()) else { return };
+                        this.error = None;
+                        this.state.update(cx, |s, cx| {
+                            s.folder = Some(path.to_string_lossy().into_owned());
+                            cx.notify();
+                        });
+                    }
+                    Err(e) => this.error = Some(e.to_string().into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn suggestions(&self, t: &Typed, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -458,8 +555,12 @@ impl Composer {
             (!rows.is_empty()).then(|| v_flex().flex_1().min_w_0().child(heading).children(rows))
         };
         let list = div().id("hits").test_support().role(Role::ListBox).aria_label("Models and machines");
-        let list = list.flex().items_start().gap_1().p_1().border_b_1().border_color(cx.theme().border);
-        list.children(group("Hand over to", false)).children(group("Machines", true))
+        let list = list.flex().items_start().gap_1().p_1().border_color(cx.theme().border);
+        let (list, models) = match self.thread {
+            Some(_) => (list.border_b_1(), "Hand over to"),
+            None => (list.border_t_1(), "Models"),
+        };
+        list.children(group(models, false)).children(group("Machines", true))
     }
 }
 
@@ -471,14 +572,17 @@ impl Render for Composer {
         let busy = s.thread().is_some_and(|t| t.status != Status::Idle);
         let focused = self.input.focus_handle(cx).is_focused(window);
         let to = SharedString::from(route.describe());
-        let model = s.thread().map(|t| {
-            let t = &t.thread;
-            format!("{} · {}", t.provider.name(), name_of(&s.prefs.machines, t.provider, &t.model))
-        });
+        let new = self.thread.is_none();
+        let model = match own(s) {
+            Some((provider, model, _)) => {
+                format!("{} · {}", provider.name(), name_of(&s.prefs.machines, provider, &model))
+            }
+            None => "No models found yet".into(),
+        };
         let picker = Select::new(&self.picker)
             .small()
             .appearance(false)
-            .placeholder(model.unwrap_or_default())
+            .placeholder(model)
             .accessibility_label("Model")
             .search_placeholder("Search models…")
             .menu_width(px(288.))
@@ -512,7 +616,22 @@ impl Render for Composer {
         let status = div().id("route").test_support().role(Role::Status).aria_label(to.clone());
         let status = status.flex_1().min_w_0().truncate().mr_2().text_right().text_size(px(12.));
         let status = status.text_color(cx.theme().muted_foreground).child(to);
-        let bar = h_flex().gap_1().px_2().pt_1().pb_2().child(div().flex_shrink_0().child(picker)).child(status);
+        let folder = new.then(|| {
+            let name = s.folder().map_or("Choose folder".into(), |f| short(f));
+            let button = Button::new("folder").ghost().small().icon(IconName::Folder).label(name.clone());
+            let button = button.accessibility_label(format!("Folder: {name}"));
+            button.on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx)))
+        });
+        let bar = h_flex().gap_1().px_2().pt_1().pb_2().child(div().flex_shrink_0().child(picker));
+        let bar = bar.children(folder).child(status);
+        let list = self.typed.as_ref().map(|t| self.suggestions(t, cx));
+        let (above, below) = if new { (None, list) } else { (list, None) };
+        let message = div().id("message").test_support().px_1().pt_1().text_size(px(if new { 16. } else { 14. }));
+        let message = message.when(new, |d| d.min_h(px(88.)).pt_2()).child(input);
+        // All of the empty space is there to click on, not only the first line.
+        let message = message.on_click(cx.listener(|this, _, window, cx| {
+            this.input.update(cx, |i, cx| i.focus(window, cx));
+        }));
         v_flex()
             .id("composer")
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(false, cx)))
@@ -537,9 +656,10 @@ impl Render for Composer {
             .border_1()
             .border_color(if focused { Palette::of(cx).faint } else { cx.theme().input })
             .bg(cx.theme().popover)
-            .children(self.typed.as_ref().map(|t| self.suggestions(t, cx)))
-            .child(div().id("message").test_support().px_1().pt_1().text_size(px(14.)).child(input))
+            .children(above)
+            .child(message)
             .children(error)
             .child(bar.children(stop).children(send))
+            .children(below)
     }
 }

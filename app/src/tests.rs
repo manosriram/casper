@@ -377,6 +377,42 @@ fn a_turn_streams_stops_and_is_handed_over(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_first_thread_starts_from_an_empty_window(cx: &mut TestAppContext) {
+    let mut c = launch(folder(), cx);
+    assert!(c.sees("message") && !c.sees("transcript"));
+    c.write("hello");
+    c.press("enter");
+    assert!(c.label("error").starts_with("No model"), "the CLIs haven't answered yet");
+    c.models();
+    c.press("enter");
+    assert!(c.label("error").starts_with("Choose the folder"));
+    c.cx.simulate_path_prompt_response(|_| None);
+    c.cx.run_until_parked();
+    assert_eq!((c.draft(), c.order().len()), ("hello".into(), 0), "cancelling the dialog changes nothing");
+    c.click("folder");
+    let dir = c.dir.clone();
+    c.cx.simulate_path_prompt_response(|_| Some(vec![dir]));
+    c.cx.run_until_parked();
+    assert!(!c.sees("error"));
+
+    // A model named here takes over afterwards.
+    c.write(" @two");
+    c.press("enter");
+    c.until("open, with the message", |s| s.items.iter().any(|i| i.body["text"] == "hello @two"));
+    assert!(c.sees("transcript"));
+    c.until("handed over", |s| s.items.iter().any(|i| i.kind == "handoff"));
+
+    // The next one starts in the same folder, and the keyboard is back in the message.
+    c.command(",");
+    c.command("n");
+    c.write("again");
+    assert_eq!(c.draft(), "again");
+    c.state.update(c.cx, |s, _| s.folder = None);
+    c.press("enter");
+    c.until("a second one", |s| s.items.iter().any(|i| i.body["text"] == "You said again"));
+}
+
+#[gpui_kit::test]
 fn a_failed_send_keeps_the_draft(cx: &mut TestAppContext) {
     let mut c = launch(folder(), cx);
     c.dir = c.dir.join("site");

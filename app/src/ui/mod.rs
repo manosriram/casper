@@ -124,7 +124,11 @@ impl Render for Shell {
             let composer = div().px_6().pt_2().pb_4().flex().justify_center().child(composer.clone());
             v_flex().flex_1().min_h_0().child(div().flex_1().min_h_0().child(transcript.clone())).child(composer)
         });
-        let main = v_flex().id("main").flex_1().min_w_0().h_full().child(bar).children(chat);
+        let new = (s.current.is_none() && s.settings.is_none()).then(|| {
+            let space = || div().flex_shrink_1().flex_basis(relative(0.34));
+            v_flex().id("new").flex_1().min_h_0().items_center().p_6().child(space()).child(composer.clone())
+        });
+        let main = v_flex().id("main").flex_1().min_w_0().h_full().child(bar).children(chat).children(new);
         page.when(open, |d| d.child(sidebar.clone())).child(main)
     }
 }

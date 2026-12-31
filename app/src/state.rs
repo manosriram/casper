@@ -3,6 +3,7 @@
 //! Every call runs on Tokio: some of the core's plain functions spawn tasks, and others block.
 use crate::mentions::Choice;
 use crate::prefs::Prefs;
+use casper_core::agent::Provider;
 use casper_core::machines::MachineStatus;
 use casper_core::store::{Item, Store};
 use casper_core::threads::{Manager, Status, Summary, Target, Update};
@@ -75,6 +76,10 @@ pub struct State {
     pub items: Vec<Item>,
     /// Unsent text, by thread. `None` is New Thread's.
     pub drafts: HashMap<Option<i64>, String>,
+    /// The model chosen for the next new thread, if any.
+    pub model: Option<(Provider, String)>,
+    /// The folder chosen for it.
+    pub folder: Option<String>,
 }
 
 impl EventEmitter<Change> for State {}
@@ -121,6 +126,8 @@ impl State {
                 settings: None,
                 items: vec![],
                 drafts: HashMap::new(),
+                model: None,
+                folder: None,
             }
         }))
     }
@@ -193,6 +200,18 @@ impl State {
         cx.notify();
     }
 
+    /// The machine this app runs on.
+    pub fn local(&self) -> Option<&MachineStatus> {
+        self.prefs.machines.iter().find(|m| m.machine.is_local)
+    }
+
+    /// Where a new thread works: the chosen folder, or the one used last on this machine.
+    pub fn folder(&self) -> Option<&String> {
+        let here = self.local().map(|m| m.machine.id);
+        let last = || self.threads.iter().find(|t| Some(t.thread.machine_id) == here).map(|t| &t.thread.folder);
+        self.folder.as_ref().or_else(last)
+    }
+
     /// Opens a thread, or New Thread for `None`.
     pub fn show(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
         self.settings = None;
@@ -253,6 +272,27 @@ impl State {
     /// The open thread's unanswered permission requests, oldest first.
     pub fn asks(&self) -> impl Iterator<Item = &Item> {
         self.items.iter().filter(|i| i.kind == "permission" && i.open)
+    }
+
+    /// Starts a thread on this machine. `then` are the models that take over afterwards, in order.
+    pub fn create(
+        &self,
+        folder: String,
+        (provider, model): (Provider, String),
+        text: String,
+        then: &[Choice],
+    ) -> impl Future<Output = Result<Summary, String>> + use<> {
+        let then = targets(then);
+        self.call(move |core| async move { core.create(&folder, provider, &model, &text, then, None).await })
+    }
+
+    /// Opens a thread that was just created, which the core may not have announced yet.
+    pub fn created(&mut self, s: Summary, cx: &mut Context<Self>) {
+        let id = s.thread.id;
+        if !self.threads.iter().any(|t| t.thread.id == id) {
+            self.put(s, cx); // a newer one may be there already
+        }
+        self.show(Some(id), cx);
     }
 
     /// `then` are the models that take over afterwards, in order.
