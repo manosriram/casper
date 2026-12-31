@@ -259,9 +259,8 @@ pub async fn probe_remote_health(m: &Machine, path: &str) -> Result<Health, Stri
 /// Lists matching subdirectories on a remote machine over SSH, starting from `/` when empty or relative.
 pub async fn complete_remote_folder(m: &Machine, path: &str, prefix: &str) -> Vec<String> {
     let raw = prefix.trim();
-    let script = format!(
-        r#"
-p={p}
+    let inner = format!(
+        r#"p={p}
 if [ -z "$p" ]; then p="/";
 elif [ "$p" = "~" ]; then p="$HOME/";
 elif [ "${{p#~/}}" != "$p" ]; then p="$HOME/${{p#~/}}";
@@ -271,6 +270,7 @@ case "$p" in
   *) dir="${{p%/*}}"; [ -z "$dir" ] && dir="/"; needle="${{p##*/}}" ;;
 esac
 [ -d "$dir" ] || exit 0
+dir="${{dir%/}}"
 case "$needle" in
   .*) hidden=1 ;;
   *) hidden=0 ;;
@@ -288,17 +288,17 @@ for entry in "$dir"/* "$dir"/.*; do
     bl=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
     case "$bl" in "$nl"*) ;; *) continue ;; esac
   fi
-  clean=$(printf '%s' "$entry" | sed 's|//|/|g')
-  printf '%s\n' "$clean"
+  printf '%s\n' "$entry"
   count=$((count + 1))
   [ "$count" -ge 50 ] && break
-done
-"#,
+done"#,
         p = shell_quote(raw),
     );
-    let mut cmd = ssh_command(m, path, &script);
+    // Run via `/bin/sh -c` so remote zsh login shells don't abort on unmatched globs.
+    let remote_cmd = format!("/bin/sh -c {}", shell_quote(&inner));
+    let mut cmd = ssh_command(m, path, &remote_cmd);
     cmd.stdin(Stdio::null()).kill_on_drop(true);
-    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await else {
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await else {
         return vec![];
     };
     if !out.status.success() {

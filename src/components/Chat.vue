@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { useEventListener, useResizeObserver } from "@vueuse/core";
-import { ArrowLeft } from "@lucide/vue";
+import { ArrowLeft, PanelLeftOpen } from "@lucide/vue";
 import { computed, ref, useTemplateRef, watch } from "vue";
 import { answer, handOver, items, machineById, open, send, setModel, settings, short, stop, threads, type Choice, type Thread } from "@/backend";
+import { prefs } from "@/prefs";
 import { pieces } from "@/mentions";
 import Composer from "./Composer.vue";
 import Dot from "./Dot.vue";
@@ -53,7 +54,17 @@ const submit = (text: string, to: Choice[], starts: boolean) => {
 
 <template>
   <section class="flex min-w-0 flex-1 flex-col">
-    <header class="flex h-11 shrink-0 items-center gap-2 border-b pr-2 pl-6" data-tauri-drag-region>
+    <header class="flex h-11 shrink-0 items-center gap-2 border-b pr-2" :class="prefs.sidebar ? 'pl-6' : 'pl-20'" data-tauri-drag-region>
+      <button
+        v-if="!prefs.sidebar"
+        type="button"
+        class="grid size-7 shrink-0 place-items-center rounded-md text-faint hover:bg-accent hover:text-foreground"
+        aria-label="Show sidebar"
+        title="Show sidebar (⌘B)"
+        @click="prefs.sidebar = true"
+      >
+        <PanelLeftOpen class="size-4" />
+      </button>
       <h1 class="pointer-events-none truncate text-sm">{{ thread.title }}</h1>
       <button
         v-if="host"

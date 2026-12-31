@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { getVersion } from "@tauri-apps/api/app";
-import { Check, LoaderCircle, Plus, RefreshCw, Trash2 } from "@lucide/vue";
+import { Check, LoaderCircle, PanelLeftOpen, Plus, RefreshCw, Trash2 } from "@lucide/vue";
 import { computed, reactive, ref, useTemplateRef } from "vue";
 import logo from "../../designs/logo.svg";
 import {
@@ -189,7 +189,18 @@ async function saveMachine() {
 
 <template>
   <section class="flex min-w-0 flex-1 flex-col">
-    <div class="h-11 shrink-0" data-tauri-drag-region />
+    <div class="flex h-11 shrink-0 items-center" :class="prefs.sidebar ? 'px-4' : 'pl-20'" data-tauri-drag-region>
+      <button
+        v-if="!prefs.sidebar"
+        type="button"
+        class="grid size-7 shrink-0 place-items-center rounded-md text-faint hover:bg-accent hover:text-foreground"
+        aria-label="Show sidebar"
+        title="Show sidebar (⌘B)"
+        @click="prefs.sidebar = true"
+      >
+        <PanelLeftOpen class="size-4" />
+      </button>
+    </div>
     <div class="scroll flex-1 px-8 pb-12">
       <div class="mx-auto max-w-180">
         <header class="mb-4 flex min-h-7 items-center justify-between gap-2">
@@ -373,10 +384,10 @@ async function saveMachine() {
             <label
               v-for="t in ICON_TYPES"
               :key="t.id"
-              class="relative flex cursor-pointer flex-col items-center gap-1 rounded-md py-2 text-center text-[11px] leading-tight hover:bg-accent"
-              :class="form.icon === t.id ? 'bg-active text-foreground inset-ring inset-ring-faint' : ''"
+              class="relative flex cursor-pointer flex-col items-center gap-1 rounded-lg border py-2 text-center text-[11px] leading-tight transition-colors hover:bg-accent"
+              :class="form.icon === t.id ? 'border-faint bg-active text-foreground' : 'border-transparent'"
             >
-              <input v-model="form.icon" type="radio" :value="t.id" class="absolute inset-0 cursor-pointer opacity-0" />
+              <input v-model="form.icon" type="radio" :value="t.id" class="sr-only" />
               <MachineIcon :icon="t.id" class="size-5!" />
               <span>{{ t.label }}</span>
             </label>

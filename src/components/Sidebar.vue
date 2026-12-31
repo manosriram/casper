@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowLeft, CornerDownRight, Pencil, Plus, Settings2, Trash2 } from "@lucide/vue";
+import { ArrowLeft, CornerDownRight, PanelLeftClose, Pencil, Plus, Settings2, Trash2 } from "@lucide/vue";
 import { computed, nextTick, ref } from "vue";
 import { base, current, deleteThread, machineById, machines, open, renameThread, settings, short, threads, type Thread } from "@/backend";
 import { prefs } from "@/prefs";
@@ -58,7 +58,17 @@ function subtitle(t: Thread) {
 
 <template>
   <aside class="flex w-60 shrink-0 flex-col bg-sidebar px-2 pb-2">
-    <div class="h-11 shrink-0" data-tauri-drag-region />
+    <div class="flex h-11 shrink-0 items-center justify-end" data-tauri-drag-region>
+      <button
+        type="button"
+        class="grid size-7 place-items-center rounded-md text-faint hover:bg-accent hover:text-foreground"
+        aria-label="Hide sidebar"
+        title="Hide sidebar (⌘B)"
+        @click="prefs.sidebar = false"
+      >
+        <PanelLeftClose class="size-4" />
+      </button>
+    </div>
     <template v-if="settings">
       <button :class="item" @click="settings = null"><ArrowLeft class="size-4" />Threads</button>
       <nav class="mt-2" aria-label="Settings">

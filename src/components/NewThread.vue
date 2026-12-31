@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ChevronDown, ChevronRight, Folder } from "@lucide/vue";
+import { ChevronDown, ChevronRight, Folder, LoaderCircle, PanelLeftOpen } from "@lucide/vue";
 import { computed, nextTick, ref, useTemplateRef, watch } from "vue";
 import { completeFolder, create, localMachine, open, short, threads, type Choice, type Pick } from "@/backend";
 import { prefs } from "@/prefs";
@@ -16,6 +16,7 @@ const machineId = computed({
     chosenMachine.value = id;
     const prev = threads.value.find((t) => t.machine_id === id)?.folder;
     folder.value = prev ?? "";
+    inside.value = [];
     if (picking.value) loadFolders(typed.value);
   },
 });
@@ -28,6 +29,7 @@ const folder = ref(recent.value[0] ?? "");
 const picking = ref(false);
 const typed = ref("");
 const inside = ref<string[]>([]);
+const loadingFolders = ref(false);
 const active = ref(0);
 const problem = ref("");
 const path = useTemplateRef("path");
@@ -46,12 +48,17 @@ const rows = computed(() => {
     ...more.map((path) => ({ path, note: "" })),
   ];
 });
-const shown = (f: string) => (typed.value.trim().startsWith("/") ? f : short(f));
+const shown = (f: string) => (typed.value.trim().startsWith("~") ? short(f) : f);
 
 async function loadFolders(v: string) {
   const id = ++req;
-  const found = await completeFolder(v, machineId.value).catch(() => []);
-  if (id === req) inside.value = found;
+  loadingFolders.value = true;
+  try {
+    const found = await completeFolder(v, machineId.value).catch(() => []);
+    if (id === req) inside.value = found;
+  } finally {
+    if (id === req) loadingFolders.value = false;
+  }
 }
 
 watch(typed, (v) => {
@@ -108,7 +115,18 @@ async function submit(text: string, then: Choice[]) {
 
 <template>
   <section class="relative flex min-w-0 flex-1 flex-col">
-    <div class="absolute inset-x-0 top-0 h-11" data-tauri-drag-region />
+    <div class="absolute inset-x-0 top-0 flex h-11 items-center" :class="prefs.sidebar ? 'px-4' : 'pl-20'" data-tauri-drag-region>
+      <button
+        v-if="!prefs.sidebar"
+        type="button"
+        class="grid size-7 shrink-0 place-items-center rounded-md text-faint hover:bg-accent hover:text-foreground"
+        aria-label="Show sidebar"
+        title="Show sidebar (⌘B)"
+        @click="prefs.sidebar = true"
+      >
+        <PanelLeftOpen class="size-4" />
+      </button>
+    </div>
     <div class="scroll flex min-h-0 flex-1 flex-col items-center p-6">
       <div class="shrink basis-[34%]" />
       <Composer
@@ -146,6 +164,9 @@ async function submit(text: string, then: Choice[]) {
               @keydown="onKey"
             />
             <p v-if="problem" role="alert" class="px-3 py-1 text-xs text-destructive">{{ problem }}</p>
+            <p v-if="loadingFolders && !rows.length" class="flex items-center gap-2 px-3 py-2 text-xs text-muted-foreground">
+              <LoaderCircle class="size-3.5 animate-spin" />Loading folders…
+            </p>
             <div id="folders" role="listbox" aria-label="Folders" class="scroll mt-1 max-h-56">
               <div
                 v-for="(r, i) in rows"

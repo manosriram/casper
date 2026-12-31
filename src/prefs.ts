@@ -6,6 +6,8 @@ const defaults = {
   theme: "system" as "light" | "dark" | "system",
   size: 14,
   density: "compact" as "compact" | "comfortable",
+  /** Whether the left sidebar is visible. */
+  sidebar: true,
   /** The model new threads start with, or `null` for the last one used. */
   start: null as { provider: Provider; model: string } | null,
   /** The machine new threads start on, or `null` for this machine. */

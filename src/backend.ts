@@ -139,11 +139,15 @@ export function choicesFrom(list: ProviderInfo[]): Choice[] {
   const all = list
     .filter((p) => !p.problem && !prefs.off.includes(p.id))
     .flatMap((p) => p.models.map((m) => ({ provider: p.id, model: m.id, name: m.name, alias: m.alias })));
-  // `claude-opus-5-6` is `@opus-5-6`. If two CLIs have the same model, the later one keeps its full id.
+  // `claude-opus-5-6` -> `opus-5-6`, `gemini-4-neon-medium` -> `neon-medium`.
   const taken = new Set<string | null | undefined>(all.map((c) => c.alias));
   return all.map((c) => {
     const id = c.model.toLowerCase().replace(/[^\w./:-]+/g, "-").replace(/\W+$/, "");
-    const brief = id.split("/").pop()!.replace(/^claude-/, "").replace(/-\d{8}$/, "");
+    const brief = id
+      .split("/")
+      .pop()!
+      .replace(/^(?:claude|gemini(?:-\d+(?:\.\d+)?|-pro)?)-/, "")
+      .replace(/-\d{8}$/, "");
     const handle = [brief, id].find((h) => !taken.has(h)) ?? `${c.provider}/${id}`;
     taken.add(handle);
     return { ...c, handle };
