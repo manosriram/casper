@@ -55,9 +55,19 @@ impl Previews {
         } else {
             format!("/{sub_path}")
         };
+        // `localhost`, as many dev servers listen on only one of 127.0.0.1 and ::1.
         if machine.is_local {
+            // A server that was just announced can need a moment.
+            let mut tries = 0;
+            while tokio::net::TcpStream::connect(("localhost", port)).await.is_err() {
+                tries += 1;
+                if tries == 10 {
+                    return Err(format!("Nothing is listening on port {port} of {}.", machine.name));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             return Ok(PreviewTarget {
-                url: format!("http://127.0.0.1:{port}{suffix}"),
+                url: format!("http://localhost:{port}{suffix}"),
                 display: format!("{}:{port}{suffix}", machine.name),
                 port,
                 forwarded: false,
@@ -90,7 +100,7 @@ impl Previews {
             "-o".into(),
             "ExitOnForwardFailure=yes".into(),
             "-L".into(),
-            format!("127.0.0.1:{local_port}:127.0.0.1:{port}"),
+            format!("127.0.0.1:{local_port}:localhost:{port}"),
         ]);
         if let Some(t) = target {
             args.push(t);

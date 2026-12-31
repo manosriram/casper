@@ -4,9 +4,14 @@ set -euo pipefail
 BIN_DIR="$(cd "$(dirname "$0")" && pwd)"
 TARGET=""
 CMD=""
+FORWARD=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    -L)
+      FORWARD="$2"
+      shift 2
+      ;;
     -o|-p|-O)
       shift 2
       ;;
@@ -24,6 +29,17 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+# `-N -L 127.0.0.1:from:localhost:to` passes connections on until it's killed.
+if [ -n "$FORWARD" ] && [[ "$TARGET" != *offline* ]]; then
+  exec node -e '
+    const net = require("net"), [on, from, host, to] = process.argv[1].split(":");
+    net.createServer((a) => {
+      const b = net.connect(+to, host);
+      for (const [x, y] of [[a, b], [b, a]]) x.on("error", () => y.destroy()).pipe(y);
+    }).listen(+from, on);
+  ' "$FORWARD"
+fi
 
 # ControlMaster exit command has no remote command
 if [ -z "$CMD" ]; then
