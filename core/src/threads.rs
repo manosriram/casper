@@ -34,6 +34,8 @@ pub struct Summary {
     pub status: Status,
     /// What a linked thread said last, for the card in the thread it came from.
     pub last: Option<String>,
+    /// Whether a linked thread ended with an error, which `last` then is.
+    pub failed: bool,
 }
 
 /// A model a message is addressed to with `@handle`, optionally targeting another machine.
@@ -127,8 +129,10 @@ impl State {
     }
 
     fn summary(&self, thread: Thread) -> Summary {
-        let last = thread.parent.and_then(|_| self.store.last_text(thread.id).ok().flatten());
-        Summary { status: self.status(thread.id), last: last.map(|t| t.chars().take(300).collect()), thread }
+        let failure = thread.parent.and_then(|_| self.store.failure(thread.id).ok().flatten());
+        let failed = failure.is_some();
+        let last = failure.or_else(|| thread.parent.and_then(|_| self.store.last_text(thread.id).ok().flatten()));
+        Summary { status: self.status(thread.id), last: last.map(|t| t.chars().take(300).collect()), failed, thread }
     }
 
     fn show(&self, id: i64, update: Update) {
@@ -478,8 +482,8 @@ impl Manager {
         let (parent, seed, target_machine_id, target_folder) = {
             let s = self.lock();
             let parent = s.thread(from)?;
-            let seed = transcript(&history(&s.store, from)?);
             let mid = to[0].machine_id.unwrap_or(parent.machine_id);
+            let seed = transcript(&history(&s.store, from)?, mid != parent.machine_id);
             let folder = if mid == parent.machine_id {
                 parent.folder.clone()
             } else {
@@ -544,6 +548,16 @@ impl Manager {
         }
         then.iter().try_for_each(|t| check_model(&t.model))?;
         let path = self.path().await;
+        let away = {
+            let s = self.lock();
+            let t = s.thread(id)?;
+            let machine = s.store.machine(t.machine_id).map_err(err)?.filter(|m| !m.is_local && t.folder.starts_with('~'));
+            machine.map(|m| (m, t.folder))
+        };
+        if let Some((machine, folder)) = away {
+            let full = machines::resolve_remote_folder(&machine, path, &folder).await?;
+            self.lock().store.set_folder(id, &full).map_err(err)?;
+        }
         let mut s = self.lock();
         if s.live.get(&id).is_some_and(|l| l.busy) {
             return Err("The agent is still working on the last message.".into());
@@ -1030,7 +1044,8 @@ fn brief(text: &str, handle: &str, then: &[Target]) -> String {
     if !then.is_empty() {
         note += &format!(" When your turn ends, casper hands the conversation over to {}, in that order.", handles(then));
     }
-    note += " Do only your own part. Other models named in it have had their turn or get it after you, so don't call them yourself.";
+    note += " Do only your own part. The other @names in it are models and machines that have had their turn or get it after \
+        you, so don't call them, write to them or answer for them. If no part is yours, say so in a few words and stop.";
     format!("<casper>\n{note}\n</casper>\n\n{text}")
 }
 
@@ -1052,7 +1067,8 @@ fn history(store: &Store, id: i64) -> Res<Vec<Item>> {
 const TRANSCRIPT: usize = 24_000;
 
 /// The conversation so far for a model that wasn't there: as many of the latest messages as fit.
-fn transcript(items: &[Item]) -> String {
+/// `moved` is whether it was on another machine.
+fn transcript(items: &[Item], moved: bool) -> String {
     let mut lines = vec![];
     let mut size = 0;
     for i in items.iter().rev() {
@@ -1073,8 +1089,9 @@ fn transcript(items: &[Item]) -> String {
         lines.push(line.chars().take(TRANSCRIPT).collect::<String>());
     }
     lines.reverse();
+    let place = if moved { "on another machine, so its files may not be on yours" } else { "in this folder" };
     format!(
-        "<conversation_so_far>\nYou are taking over from another agent in this folder. What was said so far:\n\n{}\n</conversation_so_far>",
+        "<conversation_so_far>\nYou are taking over from another agent {place}. What was said so far:\n\n{}\n</conversation_so_far>",
         lines.join("\n\n")
     )
 }

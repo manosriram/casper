@@ -272,9 +272,11 @@ impl Transcript {
         let label = match to.status {
             Status::Permission => "Needs permission",
             Status::Working => "Working",
+            Status::Idle if to.failed => "Failed",
             Status::Idle => "Done",
         };
-        let done = (to.status == Status::Idle).then(|| Icon::new(IconName::Check).size(px(14.)).text_color(t.success));
+        let (icon, colour) = if to.failed { (IconName::Close, t.danger) } else { (IconName::Check, t.success) };
+        let done = (to.status == Status::Idle).then(|| Icon::new(icon).size(px(14.)).text_color(colour));
         let ring = BoxShadow::new(px(0.), px(0.), t.ring).spread_radius(px(2.)).inset();
         let muted = t.muted_foreground;
         let card = v_flex()

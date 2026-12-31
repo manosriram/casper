@@ -251,6 +251,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_folder(&self, id: i64, folder: &str) -> Result<()> {
+        self.0.execute("UPDATE threads SET folder = ?2 WHERE id = ?1", params![id, folder])?;
+        Ok(())
+    }
+
     pub fn delete_thread(&self, id: i64) -> Result<()> {
         self.0.execute("DELETE FROM threads WHERE id = ?1", [id])?;
         Ok(())
@@ -290,6 +295,13 @@ impl Store {
     /// The last thing the agent said.
     pub fn last_text(&self, thread: i64) -> Result<Option<String>> {
         let sql = "SELECT body ->> 'text' FROM items WHERE thread = ?1 AND kind = 'text' ORDER BY id DESC LIMIT 1";
+        self.0.query_row(sql, [thread], |r| r.get(0)).optional()
+    }
+
+    /// The error a thread ended with, if nothing came after it.
+    pub fn failure(&self, thread: i64) -> Result<Option<String>> {
+        let sql = "SELECT body ->> 'text' FROM items WHERE id = (SELECT MAX(id) FROM items WHERE thread = ?1)
+            AND kind = 'note' AND body ->> 'error'";
         self.0.query_row(sql, [thread], |r| r.get(0)).optional()
     }
 

@@ -345,6 +345,13 @@ async fn hand_over_opens_a_linked_thread_that_knows_the_conversation() {
     assert!(all.iter().find(|t| t.thread.id == id).unwrap().last.is_some());
     assert!(c.m.hand_over(from, vec![to(Provider::Claude, "opus")], " ").await.is_err());
     assert_eq!(c.m.threads().unwrap().len(), 2);
+
+    // One that fails says so on its card.
+    std::fs::write(c.dir.join("signed-out"), "").unwrap();
+    let id = c.m.hand_over(from, vec![to(Provider::Antigravity, "one")], "go on").await.unwrap().thread.id;
+    c.until(id, Status::Idle).await;
+    let card = c.m.threads().unwrap().into_iter().find(|t| t.thread.id == id).unwrap();
+    assert!(card.failed && card.last.unwrap().starts_with("Not signed in"));
 }
 
 #[tokio::test]
@@ -572,6 +579,20 @@ async fn remote_machine_probe_run_and_resume() {
     // Delete thread & remote machine cleanly.
     c2.m.delete_thread(id).unwrap();
     assert!(c2.m.threads().unwrap().is_empty());
+
+    // `~` is the home folder there, also for the CLIs that get it without a shell. One that's missing starts nothing.
+    let from = c2.create_on(Provider::Claude, "opus", "the word is tangerine").await;
+    c2.until(from, Status::Idle).await;
+    let there = Target { machine_id: Some(remote.id), ..to(Provider::OpenCode, "linux-dev") };
+    let child = c2.m.hand_over(from, vec![there], "ask @linux-dev").await.unwrap().thread;
+    assert!(child.folder.starts_with('/') && child.folder.ends_with("casper-remote-home"), "{}", child.folder);
+    c2.until(child.id, Status::Idle).await;
+    assert!(c2.find(child.id, "text").body["text"].as_str().unwrap().contains("another agent on another machine"));
+    c2.m.delete_thread(child.id).unwrap();
+    c2.m.delete_thread(from).unwrap();
+    let missing = c2.m.create("~/no-such-folder-casper", Provider::Claude, "opus", "hi", vec![], Some(remote.id)).await;
+    assert!(missing.err().unwrap().starts_with("Couldn't open ~/no-such-folder-casper on linux-dev"));
+
     c2.m.delete_machine(remote.id).unwrap();
     c2.m.delete_machine(offline.id).unwrap();
     assert_eq!(c2.m.machines().unwrap().len(), 1);

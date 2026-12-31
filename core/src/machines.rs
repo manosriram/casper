@@ -397,6 +397,22 @@ pub fn normalize_remote_folder(folder: &str) -> Result<String, String> {
     }
 }
 
+/// The full path of `folder` on `m`, which starts with `~`. Agents need it: they quote it, or get it without a shell.
+pub async fn resolve_remote_folder(m: &Machine, path: &str, folder: &str) -> Result<String, String> {
+    let rest = folder.trim_start_matches('~').trim_start_matches('/');
+    let mut cmd = ssh_command(m, path, &format!("cd ~/{} && pwd", shell_quote(rest)));
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
+        .await
+        .map_err(|_| format!("Timed out connecting to {}.", m.name))?
+        .map_err(|e| format!("Couldn't start ssh: {e}"))?;
+    let (said, wrong) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    // A login script can print something first.
+    let full = said.lines().rfind(|l| l.starts_with('/')).filter(|_| out.status.success());
+    let why = wrong.trim().lines().last().unwrap_or("it didn't say where it is.");
+    full.map(String::from).ok_or_else(|| format!("Couldn't open {folder} on {}: {why}", m.name))
+}
+
 /// Checks if a local path exists and is a directory (used when validating local threads).
 pub fn resolve_local_folder(folder: &str) -> Result<String, String> {
     let folder = folder.trim();

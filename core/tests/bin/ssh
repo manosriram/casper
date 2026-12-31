@@ -56,4 +56,7 @@ esac
 # Run the remote shell command locally with our fake CLIs first on PATH.
 # Strip the remote_exec_script's PATH prepend so fake CLIs stay ahead of system binaries.
 export PATH="$BIN_DIR:$PATH"
+# Its own home folder, so nothing runs in the real one.
+export HOME="${TMPDIR:-/tmp}/casper-remote-home"
+mkdir -p "$HOME"
 exec /bin/sh -c "PATH=\"$BIN_DIR:\$PATH\"; $CMD"
