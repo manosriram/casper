@@ -137,7 +137,7 @@ function startResize(e: PointerEvent) {
           <ArrowLeft class="size-3.5" /><span class="truncate">Handed over from {{ parent.title }}, with its conversation</span>
         </Button>
         <template v-for="i in shown" :key="i.id">
-          <div v-if="i.kind === 'user' || i.kind === 'handoff'" class="mb-1 max-w-[85%] cursor-auto self-end rounded-lg bg-active px-3 py-2 whitespace-pre-wrap select-text [overflow-wrap:anywhere]">
+          <div v-if="i.kind === 'user' || (i.kind === 'handoff' && !i.body.asked)" class="mb-1 max-w-[85%] cursor-auto self-end rounded-lg bg-active px-3 py-2 whitespace-pre-wrap select-text [overflow-wrap:anywhere]">
             <template v-for="(p, n) in pieces(i.body.text)" :key="n">
               <span
                 v-if="p.model"

@@ -419,7 +419,7 @@ impl State {
         self.items.iter().filter(|i| i.kind == "permission" && i.open)
     }
 
-    /// Starts a thread on the chosen machine. `then` are the models that take over afterwards, in order.
+    /// Starts a thread on the chosen machine. `then` are the ones its agent can give jobs to.
     pub fn create(
         &self,
         folder: String,
@@ -440,7 +440,7 @@ impl State {
         self.show(Some(id), cx);
     }
 
-    /// `then` are the models that take over afterwards, in order.
+    /// `then` are the ones the agent can give jobs to.
     pub fn send(&self, id: i64, text: String, then: &[Choice]) -> impl Future<Output = Result<(), String>> + use<> {
         let then = targets(then);
         self.call(move |core| async move { core.send(id, &text, then).await })

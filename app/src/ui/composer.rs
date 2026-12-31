@@ -73,7 +73,7 @@ fn own(s: &State) -> Option<(Provider, String, i64)> {
 
 /// Who gets the message.
 struct Route {
-    /// The models that take over, in order.
+    /// The ones who do a part of it, for the agent of this thread.
     to: Vec<Choice>,
     /// Whether this thread gets it first.
     starts: bool,
@@ -94,12 +94,11 @@ impl Route {
 
     fn describe(&self) -> String {
         let name = |c: &Choice| c.on.as_ref().map_or(c.name.clone(), |m| format!("{} on {}", c.name, m.1));
-        let names = self.to.iter().map(name).collect::<Vec<_>>().join(", then ");
+        let names = self.to.iter().map(name).collect::<Vec<_>>().join(", ");
         match self.to.len() {
             0 => names,
-            _ if self.starts => format!("Then goes to {names}"),
-            1 => format!("Opens a linked thread with {names}"),
-            _ => format!("Goes to {names}"),
+            1 if !self.starts => format!("Opens a linked thread with {names}"),
+            _ => format!("Can ask {names}"),
         }
     }
 }

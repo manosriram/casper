@@ -303,7 +303,7 @@ impl Transcript {
             .child(div().flex_1().min_w_0().truncate().text_color(muted).child(title))
             .child(status.children(done).children(dot(to.status, cx)).child(label));
         let last = to.last.as_ref().map(|l| {
-            let line = SharedString::from(l.replace('\n', " "));
+            let line = SharedString::from(l.replace('\n', " ").replace("**", ""));
             div().pl(px(22.)).truncate().text_color(muted).child(line)
         });
         Some(card.child(line).children(last).into_any_element())

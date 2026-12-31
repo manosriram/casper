@@ -2,6 +2,7 @@
 // Speaks the Agent Client Protocol like `opencode acp` and `agy acp`. What it does depends on the message it gets.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { lead } from "./lead.mjs";
 
 const [command] = process.argv.slice(2);
 if (command === "--version") console.log("v9.9.9"), process.exit();
@@ -69,7 +70,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   } else if (text === "hang") {
     say("partial");
   } else {
-    say(`You said ${text}`);
+    say(lead(text) ?? `You said ${text}`);
     end();
   }
 });

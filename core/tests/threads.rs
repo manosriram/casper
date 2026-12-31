@@ -87,17 +87,6 @@ impl Casper {
         self.items(id).into_iter().map(|i| i.kind).collect()
     }
 
-    /// The thread `id` hands over to.
-    async fn child(&self, id: i64) -> i64 {
-        for _ in 0..600 {
-            if let Some(t) = self.m.threads().unwrap().iter().find(|t| t.thread.parent == Some(id)) {
-                return t.thread.id;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("never handed over");
-    }
-
     fn find(&self, id: i64, kind: &str) -> Item {
         self.items(id).into_iter().rfind(|i| i.kind == kind).unwrap()
     }
@@ -355,51 +344,115 @@ async fn hand_over_opens_a_linked_thread_that_knows_the_conversation() {
 }
 
 #[tokio::test]
-async fn a_message_goes_through_the_models_it_names_in_order() {
+async fn an_agent_gives_jobs_and_answers_with_the_results() {
+    let c = launch(&folder(), fake());
+    let dir = c.dir.to_str().unwrap().to_string();
+    let two = || vec![to(Provider::OpenCode, "glm"), to(Provider::Antigravity, "neon")];
+    let all = |id, kind: &str| -> Vec<String> {
+        c.items(id).iter().filter(|i| i.kind == kind).map(|i| i.body["text"].as_str().unwrap().into()).collect()
+    };
+    let (said, jobs) = (|id| all(id, "text"), |id| all(id, "handoff"));
+    for provider in Provider::ALL {
+        // Both at once. It's working until it has both results, and only its own words show.
+        let id = c.m.create(&dir, provider, "one", "ask @glm and @neon", two(), None).await.unwrap().thread.id;
+        c.until(id, Status::Idle).await;
+        let texts = said(id);
+        assert_eq!((texts.len(), texts[0].as_str()), (2, "Asking."));
+        assert!(texts[1].starts_with("Results: ask @glm and @neon"));
+        for name in ["glm", "neon"] {
+            assert!(texts[1].contains(&format!("<result from=\"{name}\">\nThe job: job for {name}")), "{}", texts[1]);
+        }
+        let mut asked = jobs(id);
+        asked.sort();
+        assert_eq!(asked, ["job for glm", "job for neon"]);
+        let child = c.find(id, "handoff").body["thread"].as_i64().unwrap();
+        assert!(said(child)[0].contains("waits for your result") && said(child)[0].contains("User: ask @glm and @neon"));
+
+        // One after the other, when it wants the first result before it goes on.
+        c.m.send(id, "in order: @glm, @neon", two()).await.unwrap();
+        c.until(id, Status::Idle).await;
+        assert_eq!(jobs(id)[2..], ["job for glm", "job for neon"]);
+        assert_eq!(said(id)[2..4], ["Asking.", "Next."]);
+        assert!(said(id)[4].contains("<result from=\"neon\">"));
+
+        // One that does nothing doesn't keep the others from being asked.
+        c.m.send(id, "quietly @glm", two()[..1].to_vec()).await.unwrap();
+        c.until(id, Status::Idle).await;
+        assert_eq!(jobs(id)[4..], ["quietly @glm"]);
+        assert!(said(id).last().unwrap().starts_with("Results: quietly @glm"));
+
+        // A name that isn't there fails, and that's a result too.
+        c.m.send(id, "wrongly @glm", two()[..1].to_vec()).await.unwrap();
+        c.until(id, Status::Idle).await;
+        assert!(said(id).last().unwrap().contains("It couldn't start: Nobody here is called that. There's glm."));
+        c.m.send(id, "thanks", vec![]).await.unwrap();
+        c.until(id, Status::Idle).await;
+        assert_eq!(said(id).last().unwrap(), "You said thanks");
+    }
+}
+
+#[tokio::test]
+async fn a_message_straight_to_a_model_comes_back_with_its_result() {
     let c = launch(&folder(), fake());
     let from = c.create_on(Provider::OpenCode, "x/one", "the word is tangerine").await;
     c.until(from, Status::Idle).await;
-    let ask = "Hand the docs to @neon and then get approval from @opus";
-    let chain = vec![to(Provider::Antigravity, "neon"), to(Provider::Claude, "opus")];
-    let neon = c.m.hand_over(from, chain, ask).await.unwrap().thread.id;
-    let opus = c.child(neon).await;
-    c.until(opus, Status::Idle).await;
-    for id in [neon, opus] {
-        assert_eq!(c.find(id, "user").body["text"], ask, "the names stay in the message");
-    }
-    assert_eq!((&c.find(from, "handoff").body["thread"], &c.find(neon, "handoff").body["thread"]), (&neon.into(), &opus.into()));
-    let got = |id| c.find(id, "text").body["text"].as_str().unwrap().to_string();
-    assert!(got(neon).contains("You are @neon") && got(neon).contains("over to @opus"));
-    assert!(got(opus).contains("You are @opus"));
-    assert!(!got(opus).rsplit("<casper>").next().unwrap().contains("hands the conversation over"), "nobody is left");
-    assert!(got(opus).contains("User: the word is tangerine"), "it knows the whole conversation");
+    let ask = "then @opus: @neon writes, @opus approves";
+    let both = vec![to(Provider::Antigravity, "neon"), to(Provider::Claude, "opus")];
+    let neon = c.m.hand_over(from, both, ask).await.unwrap().thread.id;
+    assert_eq!(c.status(from), Status::Working, "it's not done until the result is there");
+    c.until(from, Status::Idle).await;
+    assert_eq!(c.find(neon, "user").body["text"], ask);
+    let got = c.find(neon, "text").body["text"].as_str().unwrap().to_string();
+    assert!(got.contains("You are @neon") && got.contains("User: the word is tangerine"));
+    let opus = c.find(from, "handoff");
+    assert_eq!((&opus.body["text"], &opus.body["asked"]), (&"job for opus".into(), &true.into()));
+    assert!(c.find(from, "text").body["text"].as_str().unwrap().contains("<result from=\"opus\">"));
     assert_eq!(c.m.threads().unwrap().len(), 3);
 }
 
 #[tokio::test]
-async fn a_new_thread_passes_on_and_a_stopped_or_failed_one_does_not() {
+async fn jobs_that_are_stopped_deleted_or_fail_are_results_too() {
     let c = launch(&folder(), fake());
-    let dir = c.dir.to_str().unwrap();
-    let then = || vec![to(Provider::OpenCode, "glm")];
-    let id = c.m.create(dir, Provider::Claude, "opus", "write it, @glm checks", then(), None).await.unwrap().thread.id;
-    let glm = c.child(id).await;
-    c.until(glm, Status::Idle).await;
-    c.m.send(id, "hang", vec![]).await.unwrap();
-    c.until_text(id, "partial").await;
-    c.m.stop(id);
+    let dir = c.dir.to_str().unwrap().to_string();
+    let from = c.create("opus", "one").await;
+    c.until(from, Status::Idle).await;
+    let last = || c.find(from, "text").body["text"].as_str().unwrap().to_string();
+
+    let slow = async || {
+        let id = c.m.hand_over(from, vec![to(Provider::Claude, "opus")], "hang").await.unwrap().thread.id;
+        c.until_text(id, "partial").await;
+        assert_eq!((c.status(from), c.status(id)), (Status::Working, Status::Working));
+        assert!(c.m.send(from, "and?", vec![]).await.is_err(), "it's waiting");
+        id
+    };
+    c.m.stop(slow().await);
+    c.until(from, Status::Idle).await;
+    assert!(last().contains("The user stopped it") && last().contains("partial"));
+    c.m.delete_thread(slow().await).unwrap();
+    c.until(from, Status::Idle).await;
+    assert!(last().contains("It was ended before it was done."));
+
+    // Stopping the one that waits stops the job.
+    let id = slow().await;
+    c.m.stop(from);
     c.until(id, Status::Idle).await;
+    assert_eq!((c.status(from), c.find(from, "note").body["text"].as_str()), (Status::Idle, Some("Stopped")));
     assert_eq!(c.find(id, "note").body["text"], "Stopped");
 
-    c.m.send(id, "@glm hang", then()).await.unwrap();
-    c.until(id, Status::Working).await;
-    c.m.stop(id);
-    c.until(id, Status::Idle).await;
-    assert_eq!(c.find(id, "note").body["text"], "Stopped. Not passed on to @glm.");
+    let glm = || vec![to(Provider::OpenCode, "glm")];
+    c.m.send(from, "@glm hang", glm()).await.unwrap();
+    c.until(from, Status::Working).await;
+    c.m.stop(from);
+    c.until(from, Status::Idle).await;
+    assert_eq!(c.find(from, "note").body["text"], "Stopped. Not passed on to @glm.");
+
     std::fs::write(c.dir.join("signed-out"), "").unwrap();
-    let id = c.m.create(dir, Provider::Antigravity, "one", "a @glm", then(), None).await.unwrap().thread.id;
+    c.m.send(from, "ask @glm", glm()).await.unwrap();
+    c.until(from, Status::Idle).await;
+    assert!(last().contains("It failed: "), "{}", last());
+    let id = c.m.create(&dir, Provider::Antigravity, "one", "a @glm", glm(), None).await.unwrap().thread.id;
     c.until(id, Status::Idle).await;
     assert!(c.find(id, "note").body["text"].as_str().unwrap().ends_with("\nNot passed on to @glm."));
-    assert_eq!(c.m.threads().unwrap().len(), 3);
 }
 
 #[tokio::test]

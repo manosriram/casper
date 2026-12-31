@@ -91,7 +91,7 @@ export type Item =
   | Of<"user", { text: string }>
   | Of<"text", { text: string }>
   | Of<"note", { text: string; error?: boolean }>
-  | Of<"handoff", { text: string; thread: number }>
+  | Of<"handoff", { text: string; thread: number; asked?: boolean }>
   | Of<"tool", ToolBody>
   | Of<"permission", PermissionBody>;
 type Update =

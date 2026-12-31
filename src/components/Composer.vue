@@ -131,10 +131,9 @@ const starts = computed(() => !props.handsOver || !named.value.length || (is(nam
 const to = computed(() => named.value.slice(named.value[0] && is(named.value[0], props.own) && sameHost(named.value[0]) ? 1 : 0));
 const route = computed(() => {
   const label = (c: Choice) => (c.machine_name ? `${c.name} on ${c.machine_name}` : c.name);
-  const names = to.value.map(label).join(", then ");
+  const names = to.value.map(label).join(", ");
   if (!names) return "";
-  if (starts.value) return `Then goes to ${names}`;
-  return to.value.length > 1 ? `Goes to ${names}` : `Opens a linked thread with ${names}`;
+  return starts.value || to.value.length > 1 ? `Can ask ${names}` : `Opens a linked thread with ${names}`;
 });
 
 function caretMention(): { node: Text; start: number; end: number; query: string } | null {

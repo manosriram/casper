@@ -227,7 +227,9 @@ impl Transcript {
                     div().text_size(px(13.)).text_color(colour).child(note).into_any_element()
                 } else {
                     let to = i.body["thread"].as_i64().and_then(|id| self.handoff(id, s, cx));
-                    v_flex().gap_4().child(message(text, s, cx)).children(to).into_any_element()
+                    // The user didn't write what the agent here asked for. It's the title on the card.
+                    let said = (i.body["asked"] != true).then(|| message(text, s, cx));
+                    v_flex().gap_4().children(said).children(to).into_any_element()
                 }
             }
         };

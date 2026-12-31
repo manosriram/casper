@@ -401,12 +401,15 @@ fn the_first_thread_starts_from_an_empty_window(cx: &mut TestAppContext) {
     assert!(!c.sees("error") && !c.sees("folder-picker"));
     assert_eq!((c.draft(), c.order().len()), ("hello".into(), 0));
 
-    // A model named here takes over afterwards.
+    // A model named here gets a job, and the answer comes back here.
     c.write(" @two");
     c.press("enter");
     c.until("open, with the message", |s| s.items.iter().any(|i| i.body["text"] == "hello @two"));
     assert!(c.sees("transcript"));
-    c.until("handed over", |s| s.items.iter().any(|i| i.kind == "handoff"));
+    c.until("the answer", |s| {
+        let last = s.items.last().and_then(|i| i.body["text"].as_str());
+        last.is_some_and(|t| t.starts_with("Results: hello")) && s.items.iter().any(|i| i.kind == "handoff" && i.body["asked"] == true)
+    });
 
     // The next one starts in the same folder, and the keyboard is back in the message.
     c.command(",");
