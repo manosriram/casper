@@ -165,8 +165,10 @@ function removeAdjacentPill(): boolean {
 
   const isPill = (n: Node | null): n is HTMLElement =>
     n instanceof HTMLElement && typeof n.dataset.mention === "string";
+  const isSingleSpace = (n: Node | null): n is Text =>
+    n !== null && n.nodeType === Node.TEXT_NODE && /^[\s\u00a0]$/.test((n as Text).data);
 
-  // Case 1: caret directly inside editor right after a pill
+  // Case 1: caret directly inside editor
   if (startContainer === el && startOffset > 0) {
     const prev = el.childNodes[startOffset - 1];
     if (isPill(prev)) {
@@ -174,10 +176,16 @@ function removeAdjacentPill(): boolean {
       text.value = serialize(el);
       return true;
     }
+    if (isSingleSpace(prev) && isPill(prev.previousSibling)) {
+      prev.previousSibling.remove();
+      prev.remove();
+      text.value = serialize(el);
+      return true;
+    }
     return false;
   }
 
-  // Case 2: caret in a text node at offset 0 (right after pill) or offset 1 (after the auto-inserted space following a pill)
+  // Case 2: caret in a text node at offset 0 (right after pill) or offset 1 (right after the trailing space)
   if (startContainer.nodeType === Node.TEXT_NODE) {
     const t = startContainer as Text;
     const prev = t.previousSibling;
@@ -215,7 +223,7 @@ function insertPill(handle: string, label: string, svg: string) {
     const space = document.createTextNode("\u00a0");
     range.insertNode(space);
     range.insertNode(pill);
-    range.setStartAfter(space);
+    range.setStart(space, 1);
     range.collapse(true);
     sel.removeAllRanges();
     sel.addRange(range);
