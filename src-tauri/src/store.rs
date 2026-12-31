@@ -6,6 +6,18 @@ use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
 
+#[derive(Clone, Debug, Serialize)]
+pub struct Machine {
+    pub id: i64,
+    pub name: String,
+    pub host: String,
+    pub user: String,
+    pub port: Option<u16>,
+    pub icon: String,
+    pub is_local: bool,
+    pub last_seen: Option<i64>,
+}
+
 #[derive(Clone, Serialize)]
 pub struct Thread {
     pub id: i64,
@@ -13,6 +25,7 @@ pub struct Thread {
     pub folder: String,
     pub provider: Provider,
     pub model: String,
+    pub machine_id: i64,
     /// The thread this one was handed over from.
     pub parent: Option<i64>,
     #[serde(skip)]
@@ -32,7 +45,7 @@ pub struct Item {
 pub struct Store(Connection);
 
 /// One step per database version. Never change a step that has shipped; add another.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     "
     CREATE TABLE threads (
         id INTEGER PRIMARY KEY,
@@ -52,9 +65,21 @@ const MIGRATIONS: [&str; 2] = [
     CREATE INDEX items_thread ON items(thread, id);",
     "ALTER TABLE threads ADD COLUMN provider TEXT NOT NULL DEFAULT 'claude';
     ALTER TABLE threads ADD COLUMN parent INTEGER;",
+    "CREATE TABLE machines (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        host TEXT NOT NULL DEFAULT '',
+        user TEXT NOT NULL DEFAULT '',
+        port INTEGER,
+        icon TEXT NOT NULL DEFAULT '',
+        is_local INTEGER NOT NULL DEFAULT 0,
+        last_seen INTEGER
+    );
+    ALTER TABLE threads ADD COLUMN machine_id INTEGER NOT NULL DEFAULT 1;",
 ];
 
-const COLUMNS: &str = "id, title, folder, model, session, provider, parent";
+const COLUMNS: &str = "id, title, folder, model, session, provider, parent, machine_id";
+const MACHINE_COLUMNS: &str = "id, name, host, user, port, icon, is_local, last_seen";
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -66,7 +91,80 @@ impl Store {
         }
         // Nothing survives a restart mid-turn, so nothing can still be open.
         db.execute("UPDATE items SET open = 0 WHERE open = 1", [])?;
-        Ok(Self(db))
+        let store = Self(db);
+        store.ensure_local_machine()?;
+        Ok(store)
+    }
+
+    fn ensure_local_machine(&self) -> Result<()> {
+        let has: i64 = self.0.query_row("SELECT COUNT(*) FROM machines WHERE is_local = 1", [], |r| r.get(0))?;
+        if has == 0 {
+            let (name, icon) = crate::machines::local_identity();
+            self.0.execute(
+                "INSERT INTO machines (id, name, host, user, port, icon, is_local) VALUES (1, ?1, '', '', NULL, ?2, 1)",
+                params![name, icon],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn machines(&self) -> Result<Vec<Machine>> {
+        self.0
+            .prepare(&format!("SELECT {MACHINE_COLUMNS} FROM machines ORDER BY is_local DESC, id ASC"))?
+            .query_map([], machine)?
+            .collect()
+    }
+
+    pub fn machine(&self, id: i64) -> Result<Option<Machine>> {
+        self.0
+            .query_row(&format!("SELECT {MACHINE_COLUMNS} FROM machines WHERE id = ?1"), [id], machine)
+            .optional()
+    }
+
+    pub fn local_machine_id(&self) -> Result<i64> {
+        self.0.query_row("SELECT id FROM machines WHERE is_local = 1 LIMIT 1", [], |r| r.get(0))
+    }
+
+    pub fn add_machine(&self, name: &str, host: &str, user: &str, port: Option<u16>, icon: &str) -> Result<Machine> {
+        self.0.execute(
+            "INSERT INTO machines (name, host, user, port, icon, is_local) VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+            params![name, host, user, port.map(i64::from), icon],
+        )?;
+        let id = self.0.last_insert_rowid();
+        self.0.query_row(&format!("SELECT {MACHINE_COLUMNS} FROM machines WHERE id = ?1"), [id], machine)
+    }
+
+    pub fn update_machine(
+        &self,
+        id: i64,
+        name: &str,
+        host: &str,
+        user: &str,
+        port: Option<u16>,
+        icon: &str,
+    ) -> Result<Machine> {
+        self.0.execute(
+            "UPDATE machines SET name = ?2, host = ?3, user = ?4, port = ?5, icon = ?6 WHERE id = ?1",
+            params![id, name, host, user, port.map(i64::from), icon],
+        )?;
+        self.0.query_row(&format!("SELECT {MACHINE_COLUMNS} FROM machines WHERE id = ?1"), [id], machine)
+    }
+
+    pub fn delete_machine(&self, id: i64) -> Result<()> {
+        self.0.execute("DELETE FROM machines WHERE id = ?1 AND is_local = 0", [id])?;
+        Ok(())
+    }
+
+    pub fn mark_machine_seen(&self, id: i64, ts: i64, detected_icon: Option<&str>) -> Result<()> {
+        if let Some(ic) = detected_icon {
+            self.0.execute(
+                "UPDATE machines SET last_seen = ?2, icon = CASE WHEN icon = '' THEN ?3 ELSE icon END WHERE id = ?1",
+                params![id, ts, ic],
+            )?;
+        } else {
+            self.0.execute("UPDATE machines SET last_seen = ?2 WHERE id = ?1", params![id, ts])?;
+        }
+        Ok(())
     }
 
     pub fn threads(&self) -> Result<Vec<Thread>> {
@@ -89,12 +187,18 @@ impl Store {
         provider: Provider,
         model: &str,
         parent: Option<i64>,
+        machine_id: i64,
     ) -> Result<i64> {
         self.0.execute(
-            "INSERT INTO threads (title, folder, provider, model, parent) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![title, folder, provider.id(), model, parent],
+            "INSERT INTO threads (title, folder, provider, model, parent, machine_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![title, folder, provider.id(), model, parent, machine_id],
         )?;
         Ok(self.0.last_insert_rowid())
+    }
+
+    pub fn rename_thread(&self, id: i64, title: &str) -> Result<()> {
+        self.0.execute("UPDATE threads SET title = ?2 WHERE id = ?1", params![id, title])?;
+        Ok(())
     }
 
     pub fn delete_thread(&self, id: i64) -> Result<()> {
@@ -166,5 +270,20 @@ fn thread(r: &Row) -> Result<Thread> {
         session: r.get(4)?,
         provider: Provider::from_id(&provider).unwrap_or(Provider::Claude),
         parent: r.get(6)?,
+        machine_id: r.get(7)?,
+    })
+}
+
+fn machine(r: &Row) -> Result<Machine> {
+    let port: Option<i64> = r.get(4)?;
+    Ok(Machine {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        host: r.get(2)?,
+        user: r.get(3)?,
+        port: port.and_then(|p| u16::try_from(p).ok()),
+        icon: r.get(5)?,
+        is_local: r.get::<_, i64>(6)? != 0,
+        last_seen: r.get(7)?,
     })
 }

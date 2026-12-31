@@ -1,10 +1,13 @@
 mod acp;
 pub mod agent;
 mod claude;
+pub mod machines;
 pub mod store;
 pub mod threads;
 
 use agent::{Info, Provider};
+use machines::MachineStatus;
+use store::Machine;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::ipc::Channel;
@@ -38,8 +41,9 @@ async fn create_thread(
     model: String,
     text: String,
     then: Vec<Target>,
+    machine_id: Option<i64>,
 ) -> Result<Summary, String> {
-    app.create(&folder, provider, &model, &text, then).await
+    app.create(&folder, provider, &model, &text, then, machine_id).await
 }
 
 #[tauri::command]
@@ -69,10 +73,68 @@ async fn set_model(app: App<'_>, id: i64, model: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn complete_folder(prefix: String) -> Result<Vec<String>, String> {
-    tokio::task::spawn_blocking(move || threads::complete_folder(&prefix))
-        .await
-        .map_err(|e| e.to_string())
+async fn complete_folder(app: App<'_>, prefix: String, machine_id: Option<i64>) -> Result<Vec<String>, String> {
+    Ok(app.complete_folder_on(machine_id, &prefix).await)
+}
+
+#[tauri::command]
+async fn rename_thread(app: App<'_>, id: i64, title: String) -> Result<Summary, String> {
+    app.rename_thread(id, &title)
+}
+
+#[tauri::command]
+async fn delete_thread(app: App<'_>, id: i64) -> Result<(), String> {
+    app.delete_thread(id)
+}
+
+#[tauri::command]
+async fn list_machines(app: App<'_>) -> Result<Vec<Machine>, String> {
+    app.machines()
+}
+
+#[tauri::command]
+async fn probe_machines(app: App<'_>) -> Result<Vec<MachineStatus>, String> {
+    app.probe_machines().await
+}
+
+#[tauri::command]
+async fn probe_machine(app: App<'_>, id: i64) -> Result<MachineStatus, String> {
+    app.probe_machine(id).await
+}
+
+#[tauri::command]
+async fn add_machine(
+    app: App<'_>,
+    name: String,
+    host: String,
+    user: String,
+    port: Option<u16>,
+    icon: String,
+) -> Result<Machine, String> {
+    app.add_machine(&name, &host, &user, port, &icon)
+}
+
+#[tauri::command]
+async fn update_machine(
+    app: App<'_>,
+    id: i64,
+    name: String,
+    host: String,
+    user: String,
+    port: Option<u16>,
+    icon: String,
+) -> Result<Machine, String> {
+    app.update_machine(id, &name, &host, &user, port, &icon)
+}
+
+#[tauri::command]
+async fn delete_machine(app: App<'_>, id: i64) -> Result<(), String> {
+    app.delete_machine(id)
+}
+
+#[tauri::command]
+async fn install_cli(app: App<'_>, machine_id: i64, provider: Provider) -> Result<MachineStatus, String> {
+    app.install_cli(machine_id, provider).await
 }
 
 pub fn run() {
@@ -100,7 +162,25 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            providers, threads, open_thread, create_thread, hand_over, send, answer, stop, set_model, complete_folder
+            providers,
+            threads,
+            open_thread,
+            create_thread,
+            hand_over,
+            send,
+            answer,
+            stop,
+            set_model,
+            complete_folder,
+            rename_thread,
+            delete_thread,
+            list_machines,
+            probe_machines,
+            probe_machine,
+            add_machine,
+            update_machine,
+            delete_machine,
+            install_cli
         ])
         .build(tauri::generate_context!())
         .expect("casper couldn't start")

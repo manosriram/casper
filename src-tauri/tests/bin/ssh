@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "$0")" && pwd)"
+TARGET=""
+CMD=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|-p|-O)
+      shift 2
+      ;;
+    -*)
+      shift
+      ;;
+    *)
+      if [ -z "$TARGET" ]; then
+        TARGET="$1"
+        shift
+      else
+        CMD="$*"
+        break
+      fi
+      ;;
+  esac
+done
+
+# ControlMaster exit command has no remote command
+if [ -z "$CMD" ]; then
+  exit 0
+fi
+
+case "$TARGET" in
+  *offline*)
+    echo "ssh: connect to host $TARGET port 22: Operation timed out" >&2
+    exit 255
+    ;;
+esac
+
+# Run the remote shell command locally with our fake CLIs first on PATH.
+# Strip the remote_exec_script's PATH prepend so fake CLIs stay ahead of system binaries.
+export PATH="$BIN_DIR:$PATH"
+exec /bin/sh -c "PATH=\"$BIN_DIR:\$PATH\"; $CMD"

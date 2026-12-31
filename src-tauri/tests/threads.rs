@@ -47,7 +47,7 @@ impl Casper {
     }
 
     async fn create_on(&self, provider: Provider, model: &str, text: &str) -> i64 {
-        self.m.create(self.dir.to_str().unwrap(), provider, model, text, vec![]).await.unwrap().thread.id
+        self.m.create(self.dir.to_str().unwrap(), provider, model, text, vec![], None).await.unwrap().thread.id
     }
 
     async fn until_text(&self, id: i64, text: &str) {
@@ -212,7 +212,7 @@ async fn a_lost_session_starts_over() {
     let dir = folder();
     let id = {
         let store = Store::open(&dir.join("test.db")).unwrap();
-        let id = store.add_thread("t", dir.to_str().unwrap(), Provider::Claude, "opus", None).unwrap();
+        let id = store.add_thread("t", dir.to_str().unwrap(), Provider::Claude, "opus", None, 1).unwrap();
         store.set_session(id, Some("lost")).unwrap();
         id
     };
@@ -230,7 +230,7 @@ async fn bad_input_creates_no_thread() {
     let c = launch(&folder(), fake());
     let dir = c.dir.to_str().unwrap();
     for (folder, model, text) in [("/no/such/folder", "opus", "x"), ("relative", "opus", "x"), (dir, "--resume", "x"), (dir, "opus", " ")] {
-        assert!(c.m.create(folder, Provider::Claude, model, text, vec![]).await.is_err());
+        assert!(c.m.create(folder, Provider::Claude, model, text, vec![], None).await.is_err());
     }
     assert!(c.m.threads().unwrap().is_empty());
 }
@@ -374,7 +374,7 @@ async fn a_new_thread_passes_on_and_a_stopped_or_failed_one_does_not() {
     let c = launch(&folder(), fake());
     let dir = c.dir.to_str().unwrap();
     let then = || vec![to(Provider::OpenCode, "glm")];
-    let id = c.m.create(dir, Provider::Claude, "opus", "write it, @glm checks", then()).await.unwrap().thread.id;
+    let id = c.m.create(dir, Provider::Claude, "opus", "write it, @glm checks", then(), None).await.unwrap().thread.id;
     let glm = c.child(id).await;
     c.until(glm, Status::Idle).await;
     c.m.send(id, "hang", vec![]).await.unwrap();
@@ -389,7 +389,7 @@ async fn a_new_thread_passes_on_and_a_stopped_or_failed_one_does_not() {
     c.until(id, Status::Idle).await;
     assert_eq!(c.find(id, "note").body["text"], "Stopped. Not passed on to @glm.");
     std::fs::write(c.dir.join("signed-out"), "").unwrap();
-    let id = c.m.create(dir, Provider::Antigravity, "one", "a @glm", then()).await.unwrap().thread.id;
+    let id = c.m.create(dir, Provider::Antigravity, "one", "a @glm", then(), None).await.unwrap().thread.id;
     c.until(id, Status::Idle).await;
     assert!(c.find(id, "note").body["text"].as_str().unwrap().ends_with("\nNot passed on to @glm."));
     assert_eq!(c.m.threads().unwrap().len(), 3);
@@ -513,6 +513,68 @@ fn folder_completions() {
     assert_eq!(hidden, vec![format!("{s}/.secret")]);
 
     assert!(complete_folder("/definitely-not-a-real-folder-casper").is_empty());
+}
+
+#[tokio::test]
+async fn remote_machine_probe_run_and_resume() {
+    let dir = folder();
+    let c = launch(&dir, fake());
+
+    // Local machine is auto-seeded, and cannot be removed.
+    let list = c.m.machines().unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].is_local);
+    assert!(c.m.delete_machine(list[0].id).is_err());
+
+    // Add an online remote machine (handled by fake tests/bin/ssh) and an offline one.
+    let remote = c.m.add_machine("linux-dev", "linux-dev.ts.net", "dev", None, "").unwrap();
+    let offline = c.m.add_machine("sleepy-box", "offline.ts.net", "dev", Some(2222), "macbook").unwrap();
+
+    let st = c.m.probe_machine(remote.id).await.unwrap();
+    assert!(st.online, "remote should be online: {:?}", st.error);
+    assert!(!st.machine.icon.is_empty(), "icon should be auto-detected");
+    assert_eq!(st.providers.len(), 3);
+    assert!(st.providers.iter().all(|p| p.problem.is_none()), "fake CLIs should probe over fake ssh");
+
+    let off = c.m.probe_machine(offline.id).await.unwrap();
+    assert!(!off.online);
+    assert!(off.error.is_some());
+
+    // Remote folder completion works over fake ssh.
+    let sub = dir.join("remote-proj");
+    std::fs::create_dir_all(&sub).unwrap();
+    let hits = c.m.complete_folder_on(Some(remote.id), &format!("{}/rem", dir.display())).await;
+    assert_eq!(hits, vec![sub.to_string_lossy().to_string()]);
+
+    // Run a thread on the remote machine, then simulate a disconnect/restart and resume it.
+    let id = c
+        .m
+        .create(dir.to_str().unwrap(), Provider::Claude, "opus", "hello remote", vec![], Some(remote.id))
+        .await
+        .unwrap()
+        .thread
+        .id;
+    c.until(id, Status::Idle).await;
+    assert!(c.find(id, "text").body["text"].as_str().unwrap().contains("hello remote"));
+
+    // Rename thread works.
+    let renamed = c.m.rename_thread(id, "Remote work").unwrap();
+    assert_eq!(renamed.thread.title, "Remote work");
+
+    // Simulate connection drop / restart by creating a new Manager on the same DB and sending a follow-up.
+    drop(c);
+    let c2 = launch(&dir, fake());
+    c2.m.send(id, "still there", vec![]).await.unwrap();
+    c2.until(id, Status::Idle).await;
+    let items = c2.items(id);
+    assert!(items.iter().any(|i| i.kind == "text" && i.body["text"].as_str().unwrap_or("").contains("still there")));
+
+    // Delete thread & remote machine cleanly.
+    c2.m.delete_thread(id).unwrap();
+    assert!(c2.m.threads().unwrap().is_empty());
+    c2.m.delete_machine(remote.id).unwrap();
+    c2.m.delete_machine(offline.id).unwrap();
+    assert_eq!(c2.m.machines().unwrap().len(), 1);
 }
 
 #[tokio::test]

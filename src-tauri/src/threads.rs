@@ -1,7 +1,8 @@
 //! Threads and the CLI processes behind them. Knows nothing about Tauri, so tests can run it against a fake CLI.
 
 use crate::agent::{Agent, Event, Info, Provider, SESSION_LOST, own_session};
-use crate::store::{Item, Store, Thread};
+use crate::machines::{self, MachineStatus};
+use crate::store::{Item, Machine, Store, Thread};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -316,9 +317,23 @@ impl Manager {
         model: &str,
         text: &str,
         then: Vec<Target>,
+        machine_id: Option<i64>,
     ) -> Res<Summary> {
+        let machine = {
+            let s = self.lock();
+            let mid = match machine_id {
+                Some(id) => id,
+                None => s.store.local_machine_id().map_err(err)?,
+            };
+            s.store.machine(mid).map_err(err)?.ok_or_else(|| "This machine no longer exists.".to_string())?
+        };
+        let resolved = if machine.is_local {
+            machines::resolve_local_folder(folder)?
+        } else {
+            machines::normalize_remote_folder(folder)?
+        };
         let to = Target { provider, model: model.into(), handle: String::new() };
-        let id = self.add(&resolve(folder)?, &to, None, text, "", then).await?;
+        let id = self.add(&resolved, &to, None, machine.id, text, "", then).await?;
         let s = self.lock();
         Ok(s.summary(s.thread(id)?))
     }
@@ -334,18 +349,20 @@ impl Manager {
             let s = self.lock();
             (s.thread(from)?, transcript(&history(&s.store, from)?))
         };
-        let id = self.add(&parent.folder, &to[0], Some(from), text, &format!("{seed}\n\n"), then).await?;
+        let id = self.add(&parent.folder, &to[0], Some(from), parent.machine_id, text, &format!("{seed}\n\n"), then).await?;
         let s = self.lock();
         s.add(from, "handoff", false, json!({ "text": text.trim(), "thread": id }))?;
         Ok(s.summary(s.thread(id)?))
     }
 
     /// A new thread that shows `text`, and sends it after `seed`. Nothing is kept if it can't start.
+    #[allow(clippy::too_many_arguments)]
     async fn add(
         self: &Arc<Self>,
         folder: &str,
         to: &Target,
         parent: Option<i64>,
+        machine_id: i64,
         text: &str,
         seed: &str,
         then: Vec<Target>,
@@ -354,7 +371,7 @@ impl Manager {
         let ask = text.trim();
         let title = ask.strip_prefix(&format!("@{} ", to.handle)).unwrap_or(ask);
         let title: String = title.trim().lines().next().unwrap_or_default().chars().take(60).collect();
-        let id = self.lock().store.add_thread(&title, folder, to.provider, &to.model, parent).map_err(err)?;
+        let id = self.lock().store.add_thread(&title, folder, to.provider, &to.model, parent, machine_id).map_err(err)?;
         if let Err(e) = self.say(id, text, &format!("{seed}{}", brief(text, &to.handle, &then)), then).await {
             let _ = self.lock().store.delete_thread(id);
             return Err(e);
@@ -437,6 +454,208 @@ impl Manager {
         Ok(())
     }
 
+    pub fn rename_thread(&self, id: i64, title: &str) -> Res<Summary> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("Enter a title.".into());
+        }
+        let s = self.lock();
+        s.store.rename_thread(id, title).map_err(err)?;
+        self.announce(&s, id);
+        Ok(s.summary(s.thread(id)?))
+    }
+
+    pub fn delete_thread(&self, id: i64) -> Res<()> {
+        let mut s = self.lock();
+        s.kill(id);
+        s.next.remove(&id);
+        if s.open.as_ref().is_some_and(|(o, _)| *o == id) {
+            s.open = None;
+        }
+        s.store.delete_thread(id).map_err(err)
+    }
+
+    pub fn machines(&self) -> Res<Vec<Machine>> {
+        self.lock().store.machines().map_err(err)
+    }
+
+    pub fn add_machine(&self, name: &str, host: &str, user: &str, port: Option<u16>, icon: &str) -> Res<Machine> {
+        let name = machines::sanitize_name(name);
+        let host = host.trim();
+        if host.is_empty() {
+            return Err("Enter a Tailscale hostname or IP.".into());
+        }
+        self.lock().store.add_machine(&name, host, user.trim(), port, icon.trim()).map_err(|e| {
+            if e.to_string().contains("UNIQUE") {
+                format!("A machine named {name} already exists.")
+            } else {
+                e.to_string()
+            }
+        })
+    }
+
+    pub fn update_machine(
+        &self,
+        id: i64,
+        name: &str,
+        host: &str,
+        user: &str,
+        port: Option<u16>,
+        icon: &str,
+    ) -> Res<Machine> {
+        let name = machines::sanitize_name(name);
+        let s = self.lock();
+        let existing = s.store.machine(id).map_err(err)?.ok_or_else(|| "This machine no longer exists.".to_string())?;
+        let host = if existing.is_local { "" } else { host.trim() };
+        if !existing.is_local && host.is_empty() {
+            return Err("Enter a Tailscale hostname or IP.".into());
+        }
+        s.store.update_machine(id, &name, host, user.trim(), port, icon.trim()).map_err(|e| {
+            if e.to_string().contains("UNIQUE") {
+                format!("A machine named {name} already exists.")
+            } else {
+                e.to_string()
+            }
+        })
+    }
+
+    pub fn delete_machine(&self, id: i64) -> Res<()> {
+        let path = self.path.get().cloned().unwrap_or_default();
+        let mut s = self.lock();
+        let Some(m) = s.store.machine(id).map_err(err)? else {
+            return Ok(());
+        };
+        if m.is_local {
+            return Err("You can't remove this machine.".into());
+        }
+        let ids: Vec<i64> = s
+            .store
+            .threads()
+            .map_err(err)?
+            .into_iter()
+            .filter(|t| t.machine_id == id)
+            .map(|t| t.id)
+            .collect();
+        for tid in ids {
+            s.kill(tid);
+        }
+        s.store.delete_machine(id).map_err(err)?;
+        drop(s);
+        machines::close_control(&m, &path);
+        Ok(())
+    }
+
+    fn active_count(&self, machine_id: i64) -> usize {
+        let s = self.lock();
+        let Ok(all) = s.store.threads() else { return 0 };
+        all.into_iter().filter(|t| t.machine_id == machine_id && s.live.contains_key(&t.id)).count()
+    }
+
+    pub async fn probe_machine(&self, id: i64) -> Res<MachineStatus> {
+        let path = self.path().await;
+        let machine = self.lock().store.machine(id).map_err(err)?.ok_or_else(|| "This machine no longer exists.".to_string())?;
+        Ok(self.probe_one(machine, path).await)
+    }
+
+    pub async fn probe_machines(&self) -> Res<Vec<MachineStatus>> {
+        let path = self.path().await;
+        let list = self.lock().store.machines().map_err(err)?;
+        let mut out = Vec::with_capacity(list.len());
+        let futs = list.into_iter().map(|m| self.probe_one(m, path));
+        for f in futs {
+            out.push(f.await);
+        }
+        Ok(out)
+    }
+
+    async fn probe_one(&self, mut machine: Machine, path: &str) -> MachineStatus {
+        let active_agents = self.active_count(machine.id);
+        if machine.is_local {
+            let (health, providers) = tokio::join!(machines::probe_local_health(), self.providers());
+            let ts = machines::now_secs();
+            let det = machines::detect_icon(&health.os, &health.model);
+            let _ = self.lock().store.mark_machine_seen(machine.id, ts, Some(det));
+            machine.last_seen = Some(ts);
+            if machine.icon.is_empty() {
+                machine.icon = det.into();
+            }
+            return MachineStatus {
+                machine,
+                online: true,
+                cpu: health.cpu,
+                ram: health.ram,
+                active_agents,
+                providers,
+                error: None,
+            };
+        }
+        match machines::probe_remote_health(&machine, path).await {
+            Ok(health) => {
+                let ts = machines::now_secs();
+                let det = machines::detect_icon(&health.os, &health.model);
+                let _ = self.lock().store.mark_machine_seen(machine.id, ts, Some(det));
+                machine.last_seen = Some(ts);
+                if machine.icon.is_empty() {
+                    machine.icon = det.into();
+                }
+                let [a, b, c] = Provider::ALL;
+                let (a, b, c) = tokio::join!(
+                    a.probe_on(&machine, path),
+                    b.probe_on(&machine, path),
+                    c.probe_on(&machine, path)
+                );
+                MachineStatus {
+                    machine,
+                    online: true,
+                    cpu: health.cpu,
+                    ram: health.ram,
+                    active_agents,
+                    providers: vec![a, b, c],
+                    error: None,
+                }
+            }
+            Err(error) => MachineStatus {
+                machine,
+                online: false,
+                cpu: None,
+                ram: None,
+                active_agents,
+                providers: vec![],
+                error: Some(error),
+            },
+        }
+    }
+
+    pub async fn install_cli(&self, machine_id: i64, provider: Provider) -> Res<MachineStatus> {
+        let path = self.path().await;
+        let machine = self
+            .lock()
+            .store
+            .machine(machine_id)
+            .map_err(err)?
+            .ok_or_else(|| "This machine no longer exists.".to_string())?;
+        machines::install_cli(&machine, path, provider).await?;
+        self.probe_machine(machine_id).await
+    }
+
+    pub async fn complete_folder_on(&self, machine_id: Option<i64>, prefix: &str) -> Vec<String> {
+        let machine = {
+            let s = self.lock();
+            let mid = machine_id.or_else(|| s.store.local_machine_id().ok());
+            mid.and_then(|id| s.store.machine(id).ok().flatten())
+        };
+        match machine {
+            Some(m) if !m.is_local => {
+                let path = self.path().await;
+                machines::complete_remote_folder(&m, path, prefix).await
+            }
+            _ => {
+                let p = prefix.to_string();
+                tokio::task::spawn_blocking(move || complete_folder(&p)).await.unwrap_or_default()
+            }
+        }
+    }
+
     /// What each CLI on this machine offers.
     pub async fn providers(&self) -> Vec<Info> {
         let path = self.path().await;
@@ -457,30 +676,40 @@ impl Manager {
 
     /// Ends every process, keeping what the turns had produced so far.
     pub fn shutdown(&self) {
-        let mut s = self.lock();
-        for id in s.live.keys().copied().collect::<Vec<_>>() {
-            if let Some(l) = s.live.get_mut(&id) {
-                l.stopping = true;
+        let path = self.path.get().cloned().unwrap_or_default();
+        let remotes = {
+            let mut s = self.lock();
+            for id in s.live.keys().copied().collect::<Vec<_>>() {
+                if let Some(l) = s.live.get_mut(&id) {
+                    l.stopping = true;
+                }
+                report(s.finish(id, None));
+                if let Some(l) = s.live.remove(&id) {
+                    signal(l.pid, libc::SIGTERM);
+                }
             }
-            report(s.finish(id, None));
-            if let Some(l) = s.live.remove(&id) {
-                signal(l.pid, libc::SIGTERM);
-            }
+            s.store.machines().unwrap_or_default().into_iter().filter(|m| !m.is_local).collect::<Vec<_>>()
+        };
+        for m in remotes {
+            machines::close_control(&m, &path);
         }
     }
 
     fn start(self: &Arc<Self>, s: &mut State, id: i64, path: &str) -> Res<()> {
         let t = s.thread(id)?;
-        if !Path::new(&t.folder).is_dir() {
+        let machine = s
+            .store
+            .machine(t.machine_id)
+            .map_err(err)?
+            .ok_or_else(|| "This thread's machine no longer exists.".to_string())?;
+        if machine.is_local && !Path::new(&t.folder).is_dir() {
             return Err(format!("The folder {} no longer exists.", t.folder));
         }
         let name = t.provider.name();
         let (args, agent) = t.provider.agent(&t.folder, &t.model, t.session.as_deref());
         let mut child = t
             .provider
-            .command(path)?
-            .args(args)
-            .current_dir(&t.folder)
+            .command_on(&machine, path, &t.folder, &args)?
             .spawn()
             .map_err(|e| format!("Couldn't start {name}: {e}"))?;
         let (Some(mut stdin), Some(stdout), Some(mut stderr), Some(pid)) =
@@ -687,24 +916,6 @@ fn transcript(items: &[Item]) -> String {
         "<conversation_so_far>\nYou are taking over from another agent in this folder. What was said so far:\n\n{}\n</conversation_so_far>",
         lines.join("\n\n")
     )
-}
-
-/// A typed path as a full one. `~` is the home folder.
-fn resolve(folder: &str) -> Res<String> {
-    let folder = folder.trim();
-    let path = match folder.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            std::env::home_dir().unwrap_or_default().join(rest.trim_start_matches('/'))
-        }
-        _ => PathBuf::from(folder),
-    };
-    if !path.is_absolute() {
-        return Err("Enter a full path, starting with / or ~.".into());
-    }
-    match path.canonicalize() {
-        Ok(p) if p.is_dir() => Ok(p.to_string_lossy().into_owned()),
-        _ => Err(format!("There's no folder at {folder}.")),
-    }
 }
 
 /// Subfolders matching a typed path prefix, starting from `/` when empty or relative.

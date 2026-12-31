@@ -1,6 +1,7 @@
 //! The CLIs casper runs, and what every adapter has in common.
 
-use crate::{acp::Acp, claude};
+use crate::{acp::Acp, claude, machines};
+use crate::store::Machine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
@@ -161,6 +162,138 @@ impl Provider {
                 (args, Box::new(Acp::new(self, folder, model, session)))
             }
         }
+    }
+
+    /// The CLI, ready to run on `machine` inside `folder` with `args`.
+    pub fn command_on(self, machine: &Machine, path: &str, folder: &str, args: &[String]) -> Result<Command, String> {
+        if machine.is_local {
+            let mut cmd = self.command(path)?;
+            cmd.args(args).current_dir(folder);
+            return Ok(cmd);
+        }
+        let mut env: Vec<(&str, &str)> = vec![];
+        let mut pre = String::new();
+        match self {
+            Self::Claude => {}
+            Self::OpenCode => env.push(("OPENCODE_CONFIG_CONTENT", OPENCODE_CONFIG)),
+            Self::Antigravity => {
+                pre = format!(
+                    r#"mkdir -p "$HOME/.gemini/{ANTIGRAVITY_DATA}"; [ -f "$HOME/.gemini/{ANTIGRAVITY_DATA}/settings.json" ] || printf '%s' '{{"permissions":{{"ask":["write_file(*)"]}}}}' > "$HOME/.gemini/{ANTIGRAVITY_DATA}/settings.json"; "#
+                );
+            }
+        }
+        let script = format!("{pre}{}", machines::remote_exec_script(Some(folder), &env, self.bin(), args));
+        Ok(machines::ssh_command(machine, path, &script))
+    }
+
+    /// Asks the CLI on `machine` for its version and models.
+    pub async fn probe_on(self, machine: &Machine, path: &str) -> Info {
+        if machine.is_local {
+            return self.probe(path).await;
+        }
+        let mut info =
+            Info { id: self, name: self.name(), path: None, version: None, models: vec![], problem: None };
+        let find_script = format!(
+            r#"export PATH="$PATH:$HOME/.local/bin:$HOME/.claude/bin:$HOME/.opencode/bin:$HOME/.agy/bin:/opt/homebrew/bin:/usr/local/bin"; command -v {}"#,
+            self.bin()
+        );
+        let Ok(bin_path) = self.remote_output(machine, path, &find_script).await else {
+            info.problem = Some("Not installed".into());
+            return info;
+        };
+        let bin_path = bin_path.trim().to_string();
+        if bin_path.is_empty() {
+            info.problem = Some("Not installed".into());
+            return info;
+        }
+        info.path = Some(PathBuf::from(&bin_path));
+        let ver_script = machines::remote_exec_script(None, &[], self.bin(), &["--version".into()]);
+        let (version, models) = tokio::join!(
+            self.remote_output(machine, path, &ver_script),
+            self.remote_models(machine, path)
+        );
+        info.version = version.ok().and_then(|v| {
+            v.split_whitespace()
+                .map(|w| w.trim_start_matches('v'))
+                .find(|w| w.starts_with(|c: char| c.is_ascii_digit()))
+                .map(String::from)
+        });
+        match models {
+            Ok(m) if m.is_empty() => info.problem = Some(self.sign_in()),
+            Ok(m) => info.models = m,
+            Err(e) => info.problem = Some(e),
+        }
+        info
+    }
+
+    async fn remote_models(self, machine: &Machine, path: &str) -> Result<Vec<Model>, String> {
+        match self {
+            Self::Claude => {
+                let auth_script = machines::remote_exec_script(None, &[], self.bin(), &["auth".into(), "status".into()]);
+                let (auth, models) = tokio::join!(
+                    self.remote_output(machine, path, &auth_script),
+                    self.remote_claude_models(machine, path)
+                );
+                if auth.is_ok_and(|a| serde_json::from_str::<Value>(&a).is_ok_and(|a| a["loggedIn"] == false)) {
+                    return Err(self.sign_in());
+                }
+                models
+            }
+            Self::OpenCode => {
+                let script = machines::remote_exec_script(None, &[], self.bin(), &["models".into(), "--standalone".into()]);
+                Ok(self
+                    .remote_output(machine, path, &script)
+                    .await?
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| l.contains('/') && !l.contains(char::is_whitespace))
+                    .map(|id| Model { id: id.into(), name: id.rsplit('/').next().unwrap_or(id).into(), alias: None })
+                    .collect())
+            }
+            Self::Antigravity => {
+                let script = machines::remote_exec_script(None, &[], self.bin(), &["models".into()]);
+                Ok(self
+                    .remote_output(machine, path, &script)
+                    .await?
+                    .lines()
+                    .filter_map(|l| l.split_once('\t'))
+                    .map(|(id, name)| Model { id: id.trim().into(), name: name.trim().into(), alias: None })
+                    .collect())
+            }
+        }
+    }
+
+    async fn remote_claude_models(self, machine: &Machine, path: &str) -> Result<Vec<Model>, String> {
+        let probe: Vec<String> = claude::probe_args().into_iter().map(String::from).collect();
+        let script = machines::remote_exec_script(None, &[], self.bin(), &probe);
+        let mut cmd = machines::ssh_command(machine, path, &script);
+        cmd.stderr(Stdio::null()).kill_on_drop(true);
+        let ask = async {
+            let mut child = cmd.spawn().ok()?;
+            let mut stdin = child.stdin.take()?;
+            stdin.write_all(format!("{}\n", claude::initialize()).as_bytes()).await.ok()?;
+            let mut lines = BufReader::new(child.stdout.take()?).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(models) = serde_json::from_str(&line).ok().as_ref().and_then(claude::models) {
+                    return Some(models);
+                }
+            }
+            None
+        };
+        let found = tokio::time::timeout(Duration::from_secs(20), ask).await;
+        found.ok().flatten().ok_or_else(|| "Claude Code didn't answer.".into())
+    }
+
+    async fn remote_output(self, machine: &Machine, path: &str, script: &str) -> Result<String, String> {
+        let mut cmd = machines::ssh_command(machine, path, script);
+        cmd.stdin(Stdio::null()).kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await;
+        let out = out.map_err(|_| format!("{} didn't answer.", self.name()))?.map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        let said = String::from_utf8_lossy(&out.stderr);
+        Err(said.trim().lines().last().filter(|l| !l.is_empty()).unwrap_or("It stopped with an error.").into())
     }
 
     /// Asks the CLI for its version and models. Takes a few seconds.
