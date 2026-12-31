@@ -1,11 +1,11 @@
 //! The dialog that adds a machine or changes one.
-use super::machine_icon;
+use super::{button, machine_icon, off};
 use crate::state::State;
 use crate::theme::Palette;
 use casper_core::store::Machine;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
 use std::cell::Cell;
 
@@ -67,7 +67,7 @@ impl MachineForm {
                 save.update(cx, |f, cx| f.save(window, cx));
                 false
             };
-            dialog.title(title).w(px(384.)).on_ok(ok).child(form.clone())
+            dialog.title(title).close_button(false).w(px(384.)).on_ok(ok).child(form.clone())
         });
     }
 
@@ -163,7 +163,8 @@ impl Render for MachineForm {
                 .border_1()
                 .border_color(if on { Palette::of(cx).faint } else { transparent_black() })
                 .when(on, |d| d.bg(Palette::of(cx).active).text_color(cx.theme().foreground))
-                .hover(|s| s.bg(cx.theme().accent))
+                .cursor_pointer()
+                .hover(|s| s.bg(if on { Palette::of(cx).active } else { cx.theme().accent }))
                 .text_size(px(11.))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.icon = id.into();
@@ -181,9 +182,9 @@ impl Render for MachineForm {
             let alert = div().id("form-error").test_support().role(Role::Alert).aria_label(e.clone());
             alert.text_color(cx.theme().danger).child(e)
         });
-        let cancel = Button::new("cancel").ghost().small().label("Cancel");
-        let save = Button::new("save-machine").primary().small().label(if new { "Connect" } else { "Save" });
-        let save = save.disabled(self.saving).loading(self.saving);
+        let cancel = button("cancel").ghost().small().label("Cancel");
+        let save = button("save-machine").primary().small().label(if new { "Connect" } else { "Save" });
+        let save = off(save, self.saving).loading(self.saving);
         let save = save.on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
         let buttons = h_flex().justify_end().gap_2().pt_1();
         v_flex()

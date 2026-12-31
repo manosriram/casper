@@ -3,7 +3,7 @@
 //! Nothing here scrolls or clips its text, since a selection that spans messages would lose it. Long text shows its
 //! first lines until asked for all of them.
 use super::transcript::{Row, Transcript, markdown};
-use super::{dot, item, provider_icon};
+use super::{button, dot, item, provider_icon};
 use crate::highlight::highlight;
 use crate::mentions::name_of;
 use crate::state::State;
@@ -87,7 +87,7 @@ fn start(text: &str) -> Option<&str> {
 impl Transcript {
     fn show_all(&self, id: i64, label: String, cx: &Context<Self>) -> Button {
         let label = SharedString::from(label);
-        let button = Button::new("all").ghost().xsmall().label(label).text_color(cx.theme().muted_foreground);
+        let button = button("all").ghost().xsmall().label(label).text_color(cx.theme().muted_foreground);
         button.on_click(cx.listener(move |this, _, _, cx| this.toggle(id, |r| r.all = true, cx)))
     }
 
@@ -232,8 +232,8 @@ impl Transcript {
         let why = b["why"].as_str().filter(|w| !w.is_empty() && hunks.is_none() && row.text.is_none());
         let key = |key: &'static str| div().text_size(px(11.)).opacity(0.72).child(key);
         let answer = |allow| cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| this.answer(id, allow, cx));
-        let approve = Button::new("approve").primary().h(px(28.)).label("Approve").on_click(answer(true));
-        let deny = Button::new("deny").outline().h(px(28.)).label("Deny").on_click(answer(false));
+        let approve = button("approve").primary().h(px(28.)).label("Approve").on_click(answer(true));
+        let deny = button("deny").outline().h(px(28.)).label("Deny").on_click(answer(false));
         let shield = Icon::default().data(include_bytes!("../../assets/shield-alert.svg") as &[u8]);
         let shield = shield.size_4().flex_shrink_0().text_color(t.warning);
         v_flex()
@@ -289,6 +289,7 @@ impl Transcript {
             .rounded(t.radius_lg)
             .border_1()
             .border_color(t.border)
+            .cursor_pointer()
             .hover(|s| s.bg(t.accent))
             .text_size(px(13.))
             .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.show(Some(id), cx))));

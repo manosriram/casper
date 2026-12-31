@@ -1,5 +1,5 @@
 //! The open thread's messages. Only the ones in sight are drawn.
-use super::dot;
+use super::{button, dot};
 use crate::mentions::{Piece, pieces};
 use crate::state::{Change, State};
 use crate::theme::Palette;
@@ -7,7 +7,7 @@ use casper_core::store::Item;
 use casper_core::threads::Status;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewState};
 use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
@@ -245,7 +245,7 @@ impl Transcript {
         };
         let id = parent.thread.id;
         let label = format!("Handed over from {}, with its conversation", parent.thread.title);
-        let back = Button::new("origin").ghost().small().icon(IconName::ArrowLeft).label(label).max_w_full();
+        let back = button("origin").ghost().small().icon(IconName::ArrowLeft).label(label).max_w_full();
         let back = back.text_color(cx.theme().muted_foreground);
         let open = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
             this.state.update(cx, |s, cx| s.show(Some(id), cx));
@@ -296,6 +296,7 @@ impl Render for Transcript {
             this.update(cx, |t, cx| t.draw(n, cx))
         });
         let list = list.with_row_style(flush).with_bottom_fade(cx.theme().background);
+        let list = list.with_jump_button_renderer(|jump| jump.cursor_pointer());
         let text = div().text_size(px(self.size.into())).line_height(relative(1.55));
         text.id("transcript").test_support().size_full().child(list)
     }

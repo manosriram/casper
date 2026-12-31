@@ -1,7 +1,7 @@
 //! The pages of Settings.
 use super::machine_form::MachineForm;
 use super::picker::{ModelPicker, Models, machine_picker};
-use super::{machine_icon, online_dot, provider_icon};
+use super::{button, machine_icon, off, online_dot, provider_icon};
 use crate::mentions::{choices, name_of};
 use crate::prefs::{Density, Prefs, Theme};
 use crate::state::{Page, State, short};
@@ -10,7 +10,7 @@ use casper_core::agent::Provider;
 use casper_core::machines::MachineStatus;
 use casper_core::mcp::IntegrationInfo;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants, Toggle, ToggleGroup, ToggleVariants};
+use gpui_kit::component::button::{ButtonVariants, Toggle, ToggleGroup};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::SelectEvent;
@@ -141,10 +141,18 @@ impl Settings {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<T> {
         let values: Vec<T> = options.iter().map(|o| o.0).collect();
-        let toggles = options.iter().map(|(value, label)| Toggle::new(*label).label(*label).checked(*value == now));
+        let t = cx.theme();
+        let toggles = options.iter().map(|(value, label)| {
+            let on = *value == now;
+            let toggle = Toggle::new(*label).label(*label).cursor_pointer().checked(on).px_2p5().border_1();
+            let (line, text) = if on { (t.input, t.foreground) } else { (transparent_black(), t.muted_foreground) };
+            toggle.border_color(line).text_color(text).when(on, |b| b.bg(t.popover))
+        });
         ToggleGroup::new(name)
-            .segmented()
-            .outline()
+            .gap_0()
+            .p_0p5()
+            .rounded(t.radius)
+            .bg(Palette::of(cx).active)
             .single()
             .small()
             .accessibility_label(name)
@@ -187,14 +195,22 @@ impl Settings {
             None => ("New threads start with the last model you used.", "Last one used".into()),
         };
         let last = s.prefs.start.is_some().then(|| {
-            let last = Button::new("use-last").ghost().small().label("Use the last one");
+            let last = button("use-last").ghost().small().label("Use the last one");
             last.on_click(cx.listener(|this, _, _, cx| this.set(cx, |p| p.start = None)))
         });
         let model = row("Default CLI and model", Some(about.into()), cx).children(last);
+        let preview = Switch::new("auto-preview").cursor_pointer().color(cx.theme().success);
+        let preview = preview.checked(s.prefs.auto_preview);
+        let preview = preview.accessibility_label("Open Live Preview when a dev server starts");
+        let preview = preview.on_change(cx.listener(|this, on: &bool, _, cx| {
+            let on = *on;
+            this.set(cx, |p| p.auto_preview = on);
+        }));
         let start = row("Default machine", Some("New threads start on this machine.".into()), cx);
         v_flex()
             .child(start.child(boxed(div()).child(machine)))
             .child(model.child(boxed(div()).child(self.start.draw(name, false))))
+            .child(row("Open Live Preview when a dev server starts", None, cx).child(preview))
     }
 
     // ---- Machines ----
@@ -252,7 +268,7 @@ impl Settings {
                 let colour = if m.online { cx.theme().success } else { Palette::of(cx).faint };
                 says("Installed").child(Icon::new(IconName::Check).size_4().text_color(colour)).into_any_element()
             } else if m.online && !m.providers.is_empty() {
-                let install = Button::new(cli.id()).outline().xsmall().label("Install");
+                let install = button(cli.id()).outline().xsmall().label("Install");
                 let install = install.accessibility_label(format!("Install {} on {}", cli.name(), m.machine.name));
                 install.on_click(cx.listener(move |this, _, _, cx| this.install(id, cli, cx))).into_any_element()
             } else {
@@ -264,11 +280,11 @@ impl Settings {
         });
         let sure = self.confirming == Some(id);
         let machine = m.machine.clone();
-        let edit = Button::new("edit").ghost().small().label("Edit");
+        let edit = button("edit").ghost().small().label("Edit");
         let edit = edit.accessibility_label(format!("Edit {}", machine.name));
         let state = self.state.clone();
         let remove = (!machine.is_local).then(|| {
-            let remove = Button::new("remove").small().label(if sure { "Confirm" } else { "Remove" });
+            let remove = button("remove").small().label(if sure { "Confirm" } else { "Remove" });
             let label = format!("{} {}", if sure { "Confirm removing" } else { "Remove" }, machine.name);
             let remove = remove.accessibility_label(label);
             let remove = if sure { remove.danger() } else { remove.ghost().text_color(cx.theme().danger) };
@@ -333,7 +349,8 @@ impl Settings {
                 let path = div().min_w_0().truncate().child(short(&path.to_string_lossy()));
                 path.font_family(cx.theme().mono_font_family.clone()).text_size(px(12.)).text_color(muted)
             });
-            let switch = Switch::new(id.id()).checked(on).accessibility_label(format!("Use {}", p.name));
+            let switch = Switch::new(id.id()).cursor_pointer().color(cx.theme().success).checked(on);
+            let switch = switch.accessibility_label(format!("Use {}", p.name));
             let switch = switch.on_change(cx.listener(move |this, on: &bool, _, cx| {
                 let on = *on;
                 this.set(cx, |p| {
@@ -431,14 +448,15 @@ impl Settings {
         let user = backrest.then(|| field("Username (optional)", &i.user));
         let secret = field(if backrest { "Password (optional)" } else { "API key" }, &i.secret);
         let enabled = info.enabled;
-        let switch = Switch::new("enabled").checked(enabled).disabled(i.busy);
+        let switch = Switch::new("enabled").color(cx.theme().success).checked(enabled).disabled(i.busy);
         let switch = switch.accessibility_label(format!("Enable {}", info.name));
+        let switch = switch.when(!i.busy, |s| s.cursor_pointer());
         let switch = switch.on_change(cx.listener(move |this, on: &bool, window, cx| {
             this.save(n, *on, false, window, cx);
         }));
-        let save = Button::new("save").outline().small().label("Save").disabled(i.busy);
+        let save = off(button("save").outline().small().label("Save"), i.busy);
         let save = save.on_click(cx.listener(move |this, _, window, cx| this.save(n, enabled, false, window, cx)));
-        let test = Button::new("test").ghost().small().label("Test connection").disabled(i.busy).loading(i.busy);
+        let test = off(button("test").ghost().small().label("Test connection"), i.busy).loading(i.busy);
         let test = test.on_click(cx.listener(move |this, _, window, cx| this.save(n, enabled, true, window, cx)));
         let said = i.said.clone().map(|said| {
             let (text, colour) = match said {
@@ -491,21 +509,23 @@ impl Render for Settings {
         let s = self.state.read(cx);
         let Some(page) = s.settings else { return div() };
         let checking = s.checking > 0;
-        let again = |label: &'static str| {
-            let again = Button::new("check").ghost().small().disabled(checking).loading(checking);
-            again.icon(IconName::RefreshCw).accessibility_label(label).tooltip(label)
+        let again = || {
+            let again = off(button("check").small(), checking).loading(checking);
+            again.icon(IconName::RefreshCw)
         };
         let actions = match page {
             Page::Machines => {
                 let state = self.state.clone();
-                let add = Button::new("add-machine").outline().small().icon(IconName::Plus).label("Add Machine");
+                let add = button("add-machine").outline().small().icon(IconName::Plus).label("Add Machine");
                 let add = add.on_click(move |_, window, cx| MachineForm::open(state.clone(), None, window, cx));
-                let again = again("Refresh machines").on_click(cx.listener(|this, _, _, cx| this.check(None, cx)));
+                let again = again().ghost().accessibility_label("Refresh machines").tooltip("Refresh machines");
+                let again = again.on_click(cx.listener(|this, _, _, cx| this.check(None, cx)));
                 Some(h_flex().gap_2().child(again).child(add))
             }
             Page::Providers => {
                 let here = s.local().map(|m| m.machine.id);
-                let again = again("Check again").on_click(cx.listener(move |this, _, _, cx| this.check(here, cx)));
+                let again = again().outline().label("Check again");
+                let again = again.on_click(cx.listener(move |this, _, _, cx| this.check(here, cx)));
                 Some(h_flex().child(again))
             }
             _ => None,

@@ -1,5 +1,6 @@
 [workspace]
-members = ["app", "core", "src-tauri"]
+members = ["app", "core"]
+exclude = ["src-tauri"]
 resolver = "3"
 
 [workspace.package]

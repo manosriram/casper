@@ -1,10 +1,10 @@
 //! The lists that models and machines are picked from.
-use super::{machine_icon, online_dot, provider_icon};
+use super::{button, machine_icon, online_dot, provider_icon};
 use crate::mentions::{Choice, tidy};
 use crate::state::State;
 use crate::theme::Palette;
 use casper_core::agent::Provider;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::searchable_list::{SearchableGroup, SearchableListItem, SearchableVec};
 use gpui_kit::component::select::{Select, SelectState};
@@ -29,12 +29,12 @@ impl SearchableListItem for Model {
     }
 
     fn display_title(&self) -> Option<AnyElement> {
-        Some(self.title().into_any_element())
+        Some(Title(self.id.0, self.title()).into_any_element())
     }
 
     fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let name = div().min_w_0().truncate().child(self.name.clone());
-        h_flex().gap_2().text_size(px(13.)).child(provider_icon(self.id.0, cx)).child(name)
+        h_flex().w_full().cursor_pointer().gap_2().text_size(px(13.)).child(provider_icon(self.id.0, cx)).child(name)
     }
 
     fn value(&self) -> &Self::Value {
@@ -43,6 +43,16 @@ impl SearchableListItem for Model {
 
     fn matches(&self, query: &str) -> bool {
         self.names.contains(&tidy(query.trim()))
+    }
+}
+
+/// The chosen model, on the button that opens the list.
+#[derive(IntoElement)]
+struct Title(Provider, SharedString);
+
+impl RenderOnce for Title {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        h_flex().gap_1p5().child(provider_icon(self.0, cx)).child(div().min_w_0().truncate().child(self.1))
     }
 }
 
@@ -113,6 +123,7 @@ impl ModelPicker {
             .search_placeholder("Search models…")
             .menu_width(px(288.))
             .disabled(disabled || self.groups.is_empty())
+            .when(!disabled && !self.groups.is_empty(), |s| s.cursor_pointer())
     }
 }
 
@@ -126,7 +137,7 @@ pub fn machine_picker(
     let now = chosen.and_then(|id| s.machine(id)).map(|m| &m.machine);
     let name = SharedString::from(now.map_or("This machine".into(), |m| format!("@{}", m.name)));
     let machines: Vec<_> = s.prefs.machines.iter().map(|m| (m.machine.clone(), m.online, m.active_agents)).collect();
-    Button::new("machine-picker")
+    button("machine-picker")
         .ghost()
         .small()
         .icon(machine_icon(now.map_or("", |m| &m.icon)))
@@ -142,8 +153,15 @@ pub fn machine_picker(
                 let row = PopupMenuItem::element(move |_, cx| {
                     let note = div().text_size(px(11.)).text_color(Palette::of(cx).faint).child(note.clone());
                     h_flex()
-                        .w_full()
+                        .flex_1()
                         .gap_2()
+                        // The hand is for the whole row, with the space around this and the check mark.
+                        .ml(px(-32.))
+                        .pl(px(32.))
+                        .mr(px(-8.))
+                        .pr(px(8.))
+                        .min_h(px(26.))
+                        .when(online, |d| d.cursor_pointer())
                         .when(!online, |d| d.text_color(cx.theme().muted_foreground))
                         .child(online_dot(online, cx))
                         .child(machine_icon(&m.icon))

@@ -24,6 +24,7 @@ test-real: ## Run the tests that need the real CLIs, on your own accounts
 check: node_modules ## Type-check the UI and lint the backend
 	pnpm vue-tsc --noEmit
 	cargo clippy --workspace --all-targets -- -D warnings
+	cd src-tauri && cargo clippy --all-targets -- -D warnings
 
 install: build ## Copy casper.app (Tauri) to /Applications
 	ditto target/release/bundle/macos/casper.app /Applications/casper.app

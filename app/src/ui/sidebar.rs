@@ -13,6 +13,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
 
+pub const WIDTH: f32 = 240.;
+
 pub struct Sidebar {
     state: Entity<State>,
     /// The row under the pointer shows its buttons.
@@ -177,7 +179,7 @@ impl Render for Sidebar {
                 this.state.update(cx, |s, cx| s.show_settings(page, cx))
             })
         };
-        let side = v_flex().id("sidebar").w(px(240.)).h_full().flex_shrink_0().bg(cx.theme().sidebar).child(top);
+        let side = v_flex().id("sidebar").w(px(WIDTH)).h_full().flex_shrink_0().bg(cx.theme().sidebar).child(top);
         if let Some(open) = s.settings {
             let back = item("back", "Threads", false, cx).on_click(settings(None));
             let pages = v_flex().id("pages").role(Role::Navigation).aria_label("Settings").mt_2();

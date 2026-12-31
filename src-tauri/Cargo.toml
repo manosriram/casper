@@ -1,7 +1,10 @@
+# On its own, as the GPUI app's web view and Tauri need different versions of GTK's crates.
+[workspace]
+
 [package]
 name = "casper"
-version.workspace = true
-edition.workspace = true
+version = "0.1.0"
+edition = "2024"
 
 [lib]
 name = "casper_lib"

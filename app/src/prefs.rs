@@ -36,6 +36,10 @@ pub struct Prefs {
     pub default_machine: Option<i64>,
     /// CLIs switched off in Settings.
     pub off: Vec<Provider>,
+    /// Whether Live Preview opens when an agent starts a dev server.
+    pub auto_preview: bool,
+    /// The width of Live Preview, in pixels.
+    pub preview_width: f32,
     /// Asking the machines takes seconds, so their last answer shows until there's a new one.
     pub machines: Vec<MachineStatus>,
 }
@@ -50,6 +54,8 @@ impl Default for Prefs {
             start: None,
             default_machine: None,
             off: vec![],
+            auto_preview: true,
+            preview_width: 432.,
             machines: vec![],
         }
     }

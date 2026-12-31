@@ -20,7 +20,8 @@ use std::path::PathBuf;
 
 actions!(
     casper,
-    [NewThread, ToggleSettings, ToggleSidebar, CloseWindow, Minimize, Zoom, Hide, HideOthers, ShowAll, Quit]
+    [NewThread, ToggleSettings, ToggleSidebar, PreviewAddress, CloseWindow, Minimize, Zoom, Hide, HideOthers,
+        ShowAll, Quit]
 );
 
 /// The folder the Tauri app uses, so its threads are here too.
@@ -49,6 +50,7 @@ fn shortcuts(state: &Entity<State>, cx: &mut App) {
         bind!(",", ToggleSettings),
         bind!("\\", ToggleSidebar),
         bind!("b", ToggleSidebar),
+        bind!("l", PreviewAddress),
     ]);
     let s = state.clone();
     cx.on_action(move |_: &NewThread, cx| s.update(cx, |s, cx| s.show(None, cx)));
@@ -113,7 +115,10 @@ fn menus(cx: &mut App) {
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
         ]),
-        Menu::new("View").items([MenuItem::action("Toggle Sidebar", ToggleSidebar)]),
+        Menu::new("View").items([
+            MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            MenuItem::action("Live Preview Address", PreviewAddress),
+        ]),
         Menu::new("Window").items([MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)]),
     ]);
 }

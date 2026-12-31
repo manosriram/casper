@@ -6,6 +6,7 @@ use crate::prefs::Prefs;
 use casper_core::agent::Provider;
 use casper_core::machines::MachineStatus;
 use casper_core::mcp::IntegrationInfo;
+use casper_core::preview::PreviewTarget;
 use casper_core::store::{Item, Machine, Store};
 use casper_core::threads::{Manager, Status, Summary, Target, Update};
 use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Task};
@@ -249,6 +250,20 @@ impl State {
 
     pub fn test_integration(&self, id: String) -> impl Future<Output = Result<String, String>> + use<> {
         self.call(move |core| async move { core.test_integration(&id).await })
+    }
+
+    /// Makes a dev server on a machine reachable from here.
+    pub fn preview(
+        &self,
+        machine: i64,
+        (port, path): (u16, String),
+    ) -> impl Future<Output = Result<PreviewTarget, String>> + use<> {
+        self.call(move |core| async move { core.open_preview(Some(machine), port, &path).await })
+    }
+
+    /// The ports of a machine that dev servers could be on.
+    pub fn ports(&self, machine: i64) -> impl Future<Output = Result<Vec<u16>, String>> + use<> {
+        self.call(move |core| async move { Ok(core.detect_ports(Some(machine)).await) })
     }
 
     /// Folders on a new thread's machine that `path` could go on to.

@@ -1,8 +1,9 @@
 //! Where a new thread works: a path to type, with the folders it could go on to, here or over SSH.
+use super::button;
 use crate::state::{State, short};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
@@ -164,7 +165,7 @@ impl FolderPicker {
         let mono = div().flex_1().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone());
         let end = if note.is_empty() {
             let inside = path.clone();
-            let open = Button::new("inside").ghost().xsmall().icon(IconName::ChevronRight).tab_stop(false);
+            let open = button("inside").ghost().xsmall().icon(IconName::ChevronRight).tab_stop(false);
             let open = open.accessibility_label("Open folder").tooltip("Browse inside (Tab)");
             open.on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
@@ -181,6 +182,7 @@ impl FolderPicker {
             .aria_selected(n == self.active)
             .aria_label(shown.clone())
             .test_support()
+            .cursor_pointer()
             .h(px(28.))
             .flex_shrink_0()
             .gap_2()
@@ -207,7 +209,7 @@ impl Render for FolderPicker {
         let rows = self.rows(cx);
         let path = Input::new(&self.input).small().aria_label("Folder path");
         let browse = local.then(|| {
-            let browse = Button::new("browse").outline().small().label("Browse…");
+            let browse = button("browse").outline().small().label("Browse…");
             browse.on_click(cx.listener(|this, _, _, cx| this.browse(cx)))
         });
         let problem = self.problem.clone().map(|e| {

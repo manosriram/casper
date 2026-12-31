@@ -8,8 +8,11 @@ use casper_core::threads::Status;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Entity, KeyDownEvent, Keystroke, PlatformInput, TestAppContext, Window, px, size,
+    AnyWindowHandle, App, AppContext, Entity, KeyDownEvent, Keystroke, PlatformInput, TestAppContext, Window, point,
+    px, size,
 };
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -522,6 +525,122 @@ fn settings_change_what_new_threads_start_with(cx: &mut TestAppContext) {
     c.command("n");
     c.press("enter");
     c.until("a thread", |s| s.thread().is_some_and(|t| t.thread.model == "x/two"));
+}
+
+/// A server that says "hi" to everyone. Like Node's, it's only on one of the two addresses `localhost` has.
+fn server() -> u16 {
+    let listener = TcpListener::bind("[::1]:0").or_else(|_| TcpListener::bind("127.0.0.1:0")).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || listener.incoming().for_each(|c| drop(c.unwrap().write_all(b"hi"))));
+    port
+}
+
+#[gpui_kit::test]
+fn a_dev_server_opens_the_preview(cx: &mut TestAppContext) {
+    let mut c = launch(folder(), cx);
+    c.models();
+    let connected = |c: &mut Casper, what: &str| {
+        for _ in 0..300 {
+            c.cx.executor().advance_clock(Duration::from_millis(25));
+            if c.sees("connected") && c.label("connected") == "Connected" {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("never connected: {what}");
+    };
+    let id = c.create("hello");
+    c.show(id);
+    c.status(id, Status::Idle);
+    assert!(!c.sees("preview"));
+    let (one, two) = (server(), server());
+    c.click("message");
+    c.write(&format!("it's on http://localhost:{one}/a"));
+    c.press("enter");
+    connected(&mut c, "the server it mentioned");
+
+    // Settings covers it, and it's still there afterwards.
+    c.command(",");
+    assert!(!c.sees("preview"));
+    c.command(",");
+    assert_eq!(c.label("connected"), "Connected");
+
+    // Closing it isn't undone by the next message, and opening it goes back to the last server.
+    c.click("close-preview");
+    c.status(id, Status::Idle);
+    c.click("message");
+    c.write(&format!("now on http://localhost:{two}"));
+    c.press("enter");
+    let reply = format!("You said now on http://localhost:{two}");
+    c.until("the reply", |s| s.items.iter().any(|i| !i.open && i.body["text"] == reply));
+    assert!(!c.sees("preview"));
+    c.click("toggle-preview");
+    connected(&mut c, "the last server");
+
+    // The shortcut selects the address, so typing replaces it.
+    c.command("l");
+    c.write("example.com");
+    c.press("enter");
+    assert!(c.label("preview-error").contains("not on example.com"));
+    c.command("l");
+    c.write(&one.to_string());
+    c.press("enter");
+    assert!(!c.sees("preview-error"));
+    connected(&mut c, "the port that was typed");
+
+    // A server that isn't up yet can be tried again without typing it again.
+    let late = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    c.command("l");
+    c.write(&late.to_string());
+    c.press("enter");
+    for _ in 0..300 {
+        if c.sees("preview-error") {
+            break;
+        }
+        c.cx.executor().advance_clock(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(c.label("preview-error").contains(&late.to_string()));
+    let listener = TcpListener::bind(("127.0.0.1", late)).unwrap();
+    std::thread::spawn(move || listener.incoming().for_each(|c| drop(c.unwrap().write_all(b"hi"))));
+    c.click("reload");
+    assert!(!c.sees("preview-error"));
+    connected(&mut c, "the server that came up late");
+
+    // Its edge can be dragged, and the width is kept.
+    let width = |c: &mut Casper| c.state.read_with(c.cx, |s, _| s.prefs.preview_width);
+    assert_eq!(width(&mut c), 432.);
+    c.with(|w, cx| w.click("preview-edge", cx));
+    c.with(|w, cx| w.drag(point(px(767.), px(400.)), point(px(700.), px(400.)), cx));
+    assert_eq!(width(&mut c), 500.);
+
+    // An old thread that mentions a server doesn't open anything.
+    c.click("close-preview");
+    c.command("n");
+    c.show(id);
+    c.until("loaded", |s| !s.items.is_empty());
+    assert!(!c.sees("preview"));
+}
+
+#[gpui_kit::test]
+fn a_server_on_another_machine_is_reached_through_ssh(cx: &mut TestAppContext) {
+    let c = launch(folder(), cx);
+    let (core, port) = (c.state.read_with(c.cx, |s, _| s.core()), server());
+    let added = core.add_machine("homelab", "100.1.2.3", "", None, "").unwrap().id;
+    let get = |machine, port| {
+        let open = c.state.read_with(c.cx, |s, _| s.preview(machine, (port, "/x".into())));
+        let target = tokio().block_on(open)?;
+        let mut said = String::new();
+        let host = target.url.strip_prefix("http://").unwrap().split('/').next().unwrap();
+        TcpStream::connect(host).unwrap().read_to_string(&mut said).unwrap();
+        Ok((target.forwarded, target.display, said))
+    };
+    assert_eq!(get(added, port), Ok((true, format!("homelab:{port}/x"), "hi".into())));
+    let here = core.machines().unwrap().into_iter().find(|m| m.is_local).unwrap();
+    assert_eq!(get(here.id, port), Ok((false, format!("{}:{port}/x", here.name), "hi".into())));
+    let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let nothing: Result<_, String> = get(here.id, free);
+    assert!(nothing.unwrap_err().starts_with("Nothing is listening"));
 }
 
 #[gpui_kit::test]

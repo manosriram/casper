@@ -2,7 +2,7 @@
 use super::folder::FolderPicker;
 use super::picker::{ModelPicker, Models, machine_picker};
 use super::transcript::Transcript;
-use super::{machine_icon, provider_icon};
+use super::{button, machine_icon, off, provider_icon};
 use crate::mentions::{Choice, Piece, choices, find, mentions, name_of, pieces, providers, tidy, typing};
 use crate::state::{Change, State, short};
 use crate::theme::Palette;
@@ -15,7 +15,7 @@ use gpui_kit::component::input::{
     Textarea, TextareaState,
 };
 use gpui_kit::component::select::SelectEvent;
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
 use std::ops::Range;
 use std::pin::Pin;
@@ -453,6 +453,7 @@ impl Composer {
                 .aria_selected(n == t.active)
                 .aria_label(format!("{name}, {note}"))
                 .test_support()
+                .cursor_pointer()
                 .h(px(28.))
                 .gap_2()
                 .px_3()
@@ -508,6 +509,7 @@ impl Render for Composer {
         };
         let picker = self.picker.draw(model, busy);
         let input = Textarea::new(&self.input).aria_label("Message").appearance(false).readonly(self.sending());
+        let input = input.text_size(px(if new { 16. } else { 14. }));
         let input = input.token(|token, _, cx| {
             let icon = match token.token().id().strip_prefix("machine:") {
                 Some(icon) => machine_icon(icon),
@@ -517,7 +519,7 @@ impl Render for Composer {
         });
         let square = |b: Button| b.with_size(px(28.)).rounded(cx.theme().radius);
         let stop = busy.then(|| {
-            let stop = square(Button::new("stop")).icon(Icon::new(IconName::Square).size(px(12.)));
+            let stop = square(button("stop")).icon(Icon::new(IconName::Square).size(px(12.)));
             let stop = if route.starts { stop.primary() } else { stop.outline() };
             stop.accessibility_label("Stop").tooltip("Stop").on_click(cx.listener(|this, _, _, cx| {
                 let s = this.state.read(cx);
@@ -525,8 +527,8 @@ impl Render for Composer {
             }))
         });
         let send = (!busy || !route.starts).then(|| {
-            let send = square(Button::new("send")).primary().icon(IconName::ArrowUp).accessibility_label("Send");
-            let send = send.disabled(!self.can_send(&text, &route, cx));
+            let send = square(button("send")).primary().icon(IconName::ArrowUp).accessibility_label("Send");
+            let send = off(send, !self.can_send(&text, &route, cx));
             send.on_click(cx.listener(|this, _, window, cx| this.go(window, cx)))
         });
         let error = self.error.clone().map(|e| {
@@ -539,7 +541,7 @@ impl Render for Composer {
         let folder = new.then(|| {
             let name = s.folder().map_or("Choose folder".into(), |f| short(f));
             // A long path gives way to the rest of the bar.
-            let button = Button::new("folder").ghost().small().icon(IconName::Folder).min_w_0().flex_shrink(1.);
+            let button = button("folder").ghost().small().icon(IconName::Folder).min_w_0().flex_shrink(1.);
             let button = button.child(div().min_w_0().truncate().child(name.clone()));
             let button = button.accessibility_label(format!("Folder: {name}"));
             button.on_click(cx.listener(|this, _, window, cx| match this.folders.take() {
@@ -564,7 +566,7 @@ impl Render for Composer {
         let bar = bar.children(machine).children(folder).child(status);
         let list = self.typed.as_ref().map(|t| self.suggestions(t, cx));
         let (above, below) = if new { (None, list) } else { (list, None) };
-        let message = div().id("message").test_support().px_1().pt_1().text_size(px(if new { 16. } else { 14. }));
+        let message = div().id("message").test_support().px_1().pt_1();
         let message = message.when(new, |d| d.min_h(px(88.)).pt_2()).child(input);
         // Only here: the lists in the bar and below have keys of their own.
         let message = message

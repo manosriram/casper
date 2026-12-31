@@ -4,20 +4,23 @@ mod composer;
 mod folder;
 mod machine_form;
 mod picker;
+mod preview;
 mod settings;
 mod sidebar;
 mod transcript;
 
-use crate::prefs;
+use crate::{PreviewAddress, prefs};
 use crate::state::{Page, State, short};
 use crate::theme::{self, Palette};
 use casper_core::agent::Provider;
 use casper_core::threads::Status;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, TitleBar, h_flex, v_flex};
+use gpui_kit::component::resizable::{HandleEdge, resize_handle};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, TitleBar, WindowExt, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
 use composer::Composer;
+use preview::Preview;
 use settings::Settings;
 use sidebar::Sidebar;
 use std::time::Duration;
@@ -29,6 +32,17 @@ pub struct Shell {
     focus: FocusHandle,
     /// The theme that was applied.
     theme: prefs::Theme,
+    /// How wide the preview is while its edge is dragged.
+    width: Option<f32>,
+}
+
+/// The preview's edge, being dragged.
+struct Edge;
+
+impl Render for Edge {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
 }
 
 struct Parts {
@@ -37,6 +51,7 @@ struct Parts {
     transcript: Entity<Transcript>,
     composer: Entity<Composer>,
     settings: Entity<Settings>,
+    preview: Entity<Preview>,
 }
 
 impl Shell {
@@ -62,9 +77,11 @@ impl Shell {
             let transcript = cx.new(|cx| Transcript::new(state.clone(), cx));
             let composer = cx.new(|cx| Composer::new(state.clone(), transcript.clone(), window, cx));
             let settings = cx.new(|cx| Settings::new(state.clone(), window, cx));
-            Parts { state, sidebar, transcript, composer, settings }
+            let preview = cx.new(|cx| Preview::new(state.clone(), window, cx));
+            cx.observe(&preview, |_, _, cx| cx.notify()).detach();
+            Parts { state, sidebar, transcript, composer, settings, preview }
         });
-        Self { parts, focus, theme }
+        Self { parts, focus, theme, width: None }
     }
 
     /// ⌥A and ⌥D answer the oldest request. Holding them doesn't answer the next one too.
@@ -86,11 +103,29 @@ impl Shell {
     }
 }
 
+impl Shell {
+    fn preview_address(&mut self, _: &PreviewAddress, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(p) = &self.parts else { return };
+        let s = p.state.read(cx);
+        if s.current.is_some() && s.settings.is_none() {
+            p.preview.update(cx, |p, cx| p.edit_address(window, cx));
+        }
+    }
+
+    /// Keeps the width that the preview's edge was dragged to, or moved to with the arrow keys.
+    fn keep_width(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
+        self.width = None;
+        if let (Some(width), Ok(p)) = (width, &self.parts) {
+            p.state.update(cx, |s, cx| s.set(|p| p.preview_width = width, cx));
+        }
+    }
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = h_flex().id("page").track_focus(&self.focus).capture_key_down(cx.listener(Self::key));
         let page = page.size_full().items_start().text_size(px(13.)).line_height(relative(1.5));
-        let Parts { state, sidebar, transcript, composer, settings } = match &self.parts {
+        let Parts { state, sidebar, transcript, composer, settings, preview } = match &self.parts {
             Ok(it) => it,
             Err(e) => {
                 let text = SharedString::from(format!("casper couldn't load its threads: {e}"));
@@ -98,6 +133,10 @@ impl Render for Shell {
                 return page.child(alert.p(px(64.)).text_color(cx.theme().danger));
             }
         };
+        let s = state.read(cx);
+        let beside = s.thread().is_some() && s.settings.is_none() && preview.read(cx).open;
+        let covered = window.has_active_dialog(cx);
+        preview.update(cx, |p, cx| p.show_page(beside && !covered, cx));
         let s = state.read(cx);
         let open = s.prefs.sidebar;
         let thread = s.thread().filter(|_| s.settings.is_none());
@@ -119,7 +158,8 @@ impl Render for Shell {
             let state = state.clone();
             let name = SharedString::from(format!("@{}", m.machine.name));
             let on = online_dot(m.online, cx);
-            Button::new("machine")
+            button("machine")
+                .flex_shrink_0()
                 .custom(ButtonCustomVariant::new(cx).color(cx.theme().accent).foreground(cx.theme().muted_foreground))
                 .xsmall()
                 .rounded(px(99.))
@@ -130,11 +170,28 @@ impl Render for Shell {
                 .on_click(move |_, _, cx| state.update(cx, |s, cx| s.show_settings(Some(Page::Machines), cx)))
         });
         let folder = thread.map(|t| {
-            let folder = div().flex_shrink_0().px_2().text_size(px(12.)).text_color(cx.theme().muted_foreground);
+            // It gives way before the title does.
+            let folder = div().min_w_0().flex_shrink(50.).truncate().px_2().text_size(px(12.));
+            let folder = folder.text_color(cx.theme().muted_foreground);
             folder.child(short(&t.thread.folder))
         });
         let about = h_flex().min_w_0().gap_2().children(show).children(title).children(machine).children(folder);
-        let bar = bar.child(about);
+        let toggle = thread.map(|_| {
+            let preview = preview.clone();
+            let look = if beside { cx.theme().foreground } else { cx.theme().muted_foreground };
+            button("toggle-preview")
+                .ghost()
+                .small()
+                .flex_shrink_0()
+                .mr_2()
+                .icon(IconName::Globe)
+                .label("Live Preview")
+                .text_color(look)
+                .when(beside, |b| b.bg(Palette::of(cx).active))
+                .toggled(beside)
+                .on_click(move |_, window, cx| preview.update(cx, |p, cx| p.toggle(window, cx)))
+        });
+        let bar = bar.child(about).children(toggle);
         let chat = thread.map(|_| {
             let composer = div().px_6().pt_2().pb_4().flex().justify_center().child(composer.clone());
             v_flex().flex_1().min_h_0().child(div().flex_1().min_h_0().child(transcript.clone())).child(composer)
@@ -145,7 +202,35 @@ impl Render for Shell {
         });
         let main = v_flex().id("main").flex_1().min_w_0().h_full().child(bar).children(chat).children(new);
         let main = main.children(s.settings.map(|_| div().flex_1().min_h_0().child(settings.clone())));
-        page.when(open, |d| d.child(sidebar.clone())).child(main)
+        let space = window.viewport_size().width.as_f32() - if open { sidebar::WIDTH } else { 0. };
+        // The chat keeps 320, unless the window is too small for both.
+        let most = (space - 320.).max(160.);
+        let width = self.width.unwrap_or(s.prefs.preview_width).clamp(160., most);
+        let edge = beside.then(|| {
+            resize_handle("preview-edge", Axis::Horizontal)
+                .inside(HandleEdge::Trailing)
+                .on_drag(Edge, |_, _, _, cx| cx.new(|_| Edge))
+                .role(Role::Splitter)
+                .aria_label("Resize Live Preview")
+                .tab_index(0)
+                .focus_visible(|s| s.bg(cx.theme().ring))
+                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+                    "left" => this.keep_width(Some((width + 24.).min(most)), cx),
+                    "right" => this.keep_width(Some((width - 24.).max(160.)), cx),
+                    _ => {}
+                }))
+        });
+        let pane = beside.then(|| div().w(px(width)).h_full().flex_shrink_0().child(preview.clone()));
+        page.on_action(cx.listener(Self::preview_address))
+            .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<Edge>, window, cx| {
+                let width = window.viewport_size().width - e.event.position.x;
+                this.width = Some(width.as_f32().clamp(160., most));
+                cx.notify();
+            }))
+            .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.keep_width(this.width, cx)))
+            .when(open, |d| d.child(sidebar.clone()))
+            .child(main.relative().children(edge))
+            .children(pane)
     }
 }
 
@@ -154,13 +239,23 @@ fn title_bar(bg: Hsla) -> TitleBar {
     TitleBar::new().h(px(44.)).bg(bg).border_color(transparent_black())
 }
 
+/// A button that shows a hand, which the kit leaves out.
+fn button(id: impl Into<ElementId>) -> Button {
+    Button::new(id).cursor_pointer()
+}
+
+/// `b`, which can't be pressed if `off`.
+fn off(b: Button, off: bool) -> Button {
+    if off { b.disabled(true).cursor_default() } else { b }
+}
+
 fn icon_button(id: &'static str, icon: impl Into<Icon>, label: &'static str, cx: &App) -> Button {
     let look = ButtonCustomVariant::new(cx)
         .foreground(Palette::of(cx).faint)
         .hover_foreground(cx.theme().foreground)
         .hover(cx.theme().accent)
         .active(Palette::of(cx).active);
-    Button::new(id).custom(look).small().icon(icon.into()).accessibility_label(label)
+    button(id).custom(look).small().icon(icon.into()).accessibility_label(label)
 }
 
 fn online_dot(online: bool, cx: &App) -> Div {
@@ -202,6 +297,7 @@ fn item<I: Into<ElementId>, L: Into<SharedString>>(
     cx: &App,
 ) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<I, L> {
     let ring = BoxShadow::new(px(0.), px(0.), cx.theme().ring).spread_radius(px(2.)).inset();
+    let hovered = if current { Palette::of(cx).active } else { cx.theme().accent };
     h_flex()
         .id(id)
         .role(Role::Button)
@@ -210,6 +306,7 @@ fn item<I: Into<ElementId>, L: Into<SharedString>>(
         .test_support()
         .tab_index(0)
         .focus_visible(|s| s.shadow(vec![ring]))
+        .cursor_pointer()
         .w_full()
         .h(px(32.))
         .flex_shrink_0()
@@ -217,7 +314,7 @@ fn item<I: Into<ElementId>, L: Into<SharedString>>(
         .px_2()
         .rounded(cx.theme().radius)
         .text_color(cx.theme().muted_foreground)
-        .hover(|s| s.bg(cx.theme().accent).text_color(cx.theme().foreground))
+        .hover(|s| s.bg(hovered).text_color(cx.theme().foreground))
         .when(current, |d| d.bg(Palette::of(cx).active).text_color(cx.theme().foreground))
 }
 
