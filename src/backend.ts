@@ -47,7 +47,15 @@ export type ProviderInfo = {
   problem: string | null;
 };
 /** A model that can be used now. `handle` is what `@` calls it, `alias` a short name its CLI has for it. */
-export type Choice = { provider: Provider; model: string; name: string; handle: string; alias?: string | null };
+export type Choice = {
+  provider: Provider;
+  model: string;
+  name: string;
+  handle: string;
+  alias?: string | null;
+  machine_id?: number;
+  machine_name?: string;
+};
 export type Hunk = { path?: string; oldStart?: number; newStart?: number; lines: string[] };
 export type ToolBody = {
   tool_id: string;

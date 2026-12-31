@@ -8,9 +8,11 @@ import { pieces } from "@/mentions";
 import Composer from "./Composer.vue";
 import Dot from "./Dot.vue";
 import HandoffCard from "./HandoffCard.vue";
+import MachineIcon from "./MachineIcon.vue";
 import Markdown from "./Markdown.vue";
 import ModelPicker from "./ModelPicker.vue";
 import PermissionCard from "./PermissionCard.vue";
+import ProviderIcon from "./ProviderIcon.vue";
 import ToolCard from "./ToolCard.vue";
 import { Button } from "./ui/button";
 
@@ -85,7 +87,19 @@ const submit = (text: string, to: Choice[], starts: boolean) => {
           <ArrowLeft class="size-3.5" /><span class="truncate">Handed over from {{ parent.title }}, with its conversation</span>
         </Button>
         <template v-for="i in shown" :key="i.id">
-          <div v-if="i.kind === 'user' || i.kind === 'handoff'" class="mb-1 max-w-[85%] cursor-auto self-end rounded-lg bg-active px-3 py-2 whitespace-pre-wrap select-text [overflow-wrap:anywhere]"><template v-for="(p, n) in pieces(i.body.text)" :key="n"><strong v-if="p.model" class="text-live">{{ p.text }}</strong><template v-else>{{ p.text }}</template></template></div>
+          <div v-if="i.kind === 'user' || i.kind === 'handoff'" class="mb-1 max-w-[85%] cursor-auto self-end rounded-lg bg-active px-3 py-2 whitespace-pre-wrap select-text [overflow-wrap:anywhere]">
+            <template v-for="(p, n) in pieces(i.body.text)" :key="n">
+              <span
+                v-if="p.model"
+                class="mx-0.5 inline-flex items-center gap-1 rounded-md bg-popover px-1.5 py-0.5 align-baseline text-[0.9em] font-medium text-foreground ring-1 ring-border"
+              ><ProviderIcon :provider="p.model.provider" class="size-3!" />{{ p.text }}</span>
+              <span
+                v-else-if="p.machine"
+                class="mx-0.5 inline-flex items-center gap-1 rounded-md bg-popover px-1.5 py-0.5 align-baseline text-[0.9em] font-medium text-foreground ring-1 ring-border"
+              ><MachineIcon :icon="p.machine.icon" class="size-3!" />{{ p.text }}</span>
+              <template v-else>{{ p.text }}</template>
+            </template>
+          </div>
           <HandoffCard v-if="i.kind === 'handoff'" :id="i.body.thread" />
           <Markdown v-else-if="i.kind === 'text' && i.body.text" :text="i.body.text" :streaming="i.open" />
           <ToolCard v-else-if="i.kind === 'tool'" :body="i.body" :open="i.open" :folder="thread.folder" />
@@ -107,7 +121,7 @@ const submit = (text: string, to: Choice[], starts: boolean) => {
     <div class="shrink-0 px-6 pt-2 pb-4">
       <Composer
         :draft="String(thread.id)"
-        placeholder="Reply, or type @ for a model"
+        placeholder="Reply, or type @ for a model or machine"
         hands-over
         :own="thread"
         :machine-id="thread.machine_id"

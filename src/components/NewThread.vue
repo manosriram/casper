@@ -135,10 +135,8 @@ async function submit(text: string, then: Choice[]) {
         placeholder="What should the agent do?"
         :own="model"
         :machine-id="machineId"
-        pick-machine
         :submit="submit"
         class="max-w-160 shrink-0"
-        @pick-machine="(id) => (machineId = id)"
       >
         <ModelPicker v-model="model" :machine-id="machineId" />
         <MachinePicker v-model="machineId" />

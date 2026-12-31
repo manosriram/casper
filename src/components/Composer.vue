@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { ArrowUp, Square } from "@lucide/vue";
 import { computed, nextTick, onMounted, ref, useTemplateRef, watch } from "vue";
-import { choicesFor, drafts, machines, providersFor, threads, type Choice, type MachineStatus, type Pick } from "@/backend";
-import { find, is, mentions, tidy } from "@/mentions";
+import { choicesFor, drafts, machines, providersFor, threads, type Choice, type MachineStatus, type Pick, type Provider } from "@/backend";
+import { find, is, mentions, pieces, tidy } from "@/mentions";
 import MachineIcon from "./MachineIcon.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import { Button } from "./ui/button";
@@ -16,27 +16,88 @@ const props = defineProps<{
   own?: Pick;
   /** The machine this thread runs on (filters available models). */
   machineId?: number | null;
-  /** Allow `@machine` in the popup to pick the target machine (New Thread). */
-  pickMachine?: boolean;
-  /** `@model` hands the message over right away. In a new thread, `own` goes first. */
+  /** `@model` / `@machine` hands the message over right away. In a new thread, `own` goes first. */
   handsOver?: boolean;
   /** Sends the text to `own` if it `starts`, and to the models in `to` one after the other. The draft is kept if it throws. */
   submit: (text: string, to: Choice[], starts: boolean) => Promise<unknown>;
 }>();
-const emit = defineEmits<{ stop: []; "pick-machine": [id: number] }>();
+defineEmits<{ stop: [] }>();
 
-const area = useTemplateRef("area");
+const editor = useTemplateRef("editor");
 const text = computed({ get: () => drafts[props.draft] ?? "", set: (v) => (drafts[props.draft] = v) });
 const error = ref("");
 const sending = ref(false);
 
+// ---- Inline SVG markup for contenteditable mention pills (no `@` shown) ----
+function providerSvg(p: Provider): string {
+  if (p === "claude") {
+    return `<svg viewBox="0 0 16 16" fill="none" stroke="var(--claude)" stroke-width="1.7" stroke-linecap="round" style="width:12px;height:12px;flex:none"><path d="M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2"/></svg>`;
+  }
+  if (p === "opencode") {
+    return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="miter" style="width:12px;height:12px;flex:none"><path d="M3.5 2h9v12h-9z"/><path d="M6.5 8h3v3h-3z" fill="currentColor" stroke="none"/></svg>`;
+  }
+  return `<svg viewBox="0 0 16 16" fill="none" stroke="var(--live)" stroke-width="2.2" stroke-linecap="round" style="width:12px;height:12px;flex:none"><path d="M2 13.5C4.6 13.5 5.6 3 8 3s3.4 10.5 6 10.5"/></svg>`;
+}
+
+function machineSvg(icon: string): string {
+  let body = `<rect x="2" y="3" width="12" height="8" rx="1.5"/><path d="M6 13.5h4"/>`;
+  if (icon === "mac-mini") body = `<rect x="1.8" y="5" width="12.4" height="6.5" rx="2"/><path d="M4.7 8.25h.01M7 8.25h.01M11.3 8.25h.01"/>`;
+  else if (icon === "macbook") body = `<rect x="3.3" y="3" width="9.4" height="7" rx="1.2"/><path d="M1.5 12.7h13"/>`;
+  else if (icon === "server") body = `<rect x="2.5" y="2" width="11" height="4.6" rx="1.3"/><rect x="2.5" y="9.4" width="11" height="4.6" rx="1.3"/><path d="M5 4.3h.01M8.5 4.3H11M5 11.7h.01M8.5 11.7H11"/>`;
+  else if (icon === "android") body = `<path d="M2 12a6 6 0 0 1 12 0zM4.5 7.1 3.2 4.8M11.5 7.1l1.3-2.3M5.8 9.8h.01M10.2 9.8h.01"/>`;
+  return `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" style="width:12px;height:12px;flex:none">${body}</svg>`;
+}
+
+function makePill(handle: string, label: string, svg: string): HTMLSpanElement {
+  const span = document.createElement("span");
+  span.contentEditable = "false";
+  span.dataset.mention = handle;
+  span.className =
+    "mx-0.5 inline-flex select-none items-center gap-1 rounded-md bg-active px-1.5 py-0.5 align-baseline text-[0.92em] font-medium text-foreground ring-1 ring-border";
+  span.innerHTML = `${svg}<span></span>`;
+  span.querySelector("span")!.textContent = label;
+  return span;
+}
+
+function serialize(root: HTMLElement): string {
+  let out = "";
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      out += (node.textContent ?? "").replace(/\u00a0/g, " ");
+    } else if (node instanceof HTMLElement) {
+      if (node.dataset.mention) {
+        out += `@${node.dataset.mention}`;
+      } else if (node.tagName === "BR") {
+        out += "\n";
+      } else if (node.tagName === "DIV" || node.tagName === "P") {
+        if (out && !out.endsWith("\n")) out += "\n";
+        node.childNodes.forEach(walk);
+      } else {
+        node.childNodes.forEach(walk);
+      }
+    }
+  };
+  root.childNodes.forEach(walk);
+  return out;
+}
+
+function renderDraft(val: string) {
+  const el = editor.value;
+  if (!el) return;
+  if (serialize(el) === val) return;
+  el.innerHTML = "";
+  for (const p of pieces(val)) {
+    if (p.model) el.appendChild(makePill(p.text, p.text, providerSvg(p.model.provider)));
+    else if (p.machine) el.appendChild(makePill(p.machine.name, p.machine.name, machineSvg(p.machine.icon)));
+    else if (p.text) el.appendChild(document.createTextNode(p.text));
+  }
+}
+
 // ---- @model & @machine ----
-/** What's typed after `@` at the cursor, or `null`. */
 const typed = ref<string | null>(null);
 const active = ref(0);
 const availChoices = computed(() => choicesFor(props.machineId));
 const availProviders = computed(() => providersFor(props.machineId));
-/** Models used lately come first. */
 const sorted = computed(() => {
   const rank = (c: Choice) => threads.value.findIndex((t) => is(c, t)) + 1 || Infinity;
   return [...availChoices.value].sort((a, b) => (rank(a) === rank(b) ? 0 : rank(a) - rank(b)));
@@ -45,7 +106,7 @@ const provider = (c: Choice) => availProviders.value.find((p) => p.id === c.prov
 const hits = computed(() => {
   if (typed.value === null) return [];
   const q = tidy(typed.value);
-  const meant = find(q);
+  const meant = find(q, props.machineId);
   const fit = (c: Choice) => {
     if (c === meant) return 0;
     const names = [c.alias ?? "", c.handle, c.name, provider(c)].map(tidy);
@@ -54,58 +115,89 @@ const hits = computed(() => {
   return sorted.value.filter((c) => fit(c) < 3).sort((a, b) => fit(a) - fit(b)).slice(0, 7);
 });
 const machineHits = computed<MachineStatus[]>(() => {
-  if (!props.pickMachine || typed.value === null || machines.value.length < 2) return [];
+  if (typed.value === null || !machines.value.length) return [];
   const q = typed.value.toLowerCase();
   return machines.value.filter((m) => m.online && m.name.toLowerCase().includes(q)).slice(0, 5);
 });
 const totalHits = computed(() => hits.value.length + machineHits.value.length);
-/** The name is typed in full, so Enter sends. */
 const whole = computed(() => {
   const [first, q] = [hits.value[0], tidy(typed.value ?? "")];
   return !!first && (first.alias === q || tidy(first.handle) === q);
 });
-const named = computed(() => mentions(text.value));
-const starts = computed(() => !props.handsOver || !named.value.length || is(named.value[0], props.own));
-/** Who gets the message, after `own` if that starts. */
-const to = computed(() => named.value.slice(named.value[0] && is(named.value[0], props.own) ? 1 : 0));
+
+const named = computed(() => mentions(text.value, props.own, props.machineId));
+const sameHost = (c: Choice) => !c.machine_id || c.machine_id === props.machineId;
+const starts = computed(() => !props.handsOver || !named.value.length || (is(named.value[0], props.own) && sameHost(named.value[0])));
+const to = computed(() => named.value.slice(named.value[0] && is(named.value[0], props.own) && sameHost(named.value[0]) ? 1 : 0));
 const route = computed(() => {
-  const names = to.value.map((c) => c.name).join(", then ");
+  const label = (c: Choice) => (c.machine_name ? `${c.name} on ${c.machine_name}` : c.name);
+  const names = to.value.map(label).join(", then ");
   if (!names) return "";
   if (starts.value) return `Then goes to ${names}`;
   return to.value.length > 1 ? `Goes to ${names}` : `Opens a linked thread with ${names}`;
 });
 
+function caretMention(): { node: Text; start: number; end: number; query: string } | null {
+  const sel = window.getSelection();
+  if (!sel || !sel.isCollapsed || !sel.rangeCount) return null;
+  const { startContainer, startOffset } = sel.getRangeAt(0);
+  if (startContainer.nodeType !== Node.TEXT_NODE) return null;
+  const before = (startContainer.textContent ?? "").slice(0, startOffset);
+  const m = before.match(/(?:^|[\s(])@([\w./:-]*)$/);
+  if (!m) return null;
+  return { node: startContainer as Text, start: startOffset - m[1].length - 1, end: startOffset, query: m[1] };
+}
+
 function look() {
-  const el = area.value;
-  const m = el && el.selectionStart === el.selectionEnd && el.value.slice(0, el.selectionStart).match(/(?:^|[\s(])@([\w./:-]*)$/);
-  typed.value = m ? m[1] : null;
+  const el = editor.value;
+  if (el) text.value = serialize(el);
+  const m = caretMention();
+  typed.value = m ? m.query : null;
   active.value = 0;
 }
-async function choose(c: Choice) {
-  const el = area.value!;
-  const end = el.selectionStart;
-  const start = end - typed.value!.length - 1;
-  const put = `@${c.handle} `;
-  text.value = text.value.slice(0, start) + put + text.value.slice(end).replace(/^ /, "");
+
+function insertPill(handle: string, label: string, svg: string) {
+  const el = editor.value;
+  if (!el) return;
+  const m = caretMention();
+  const sel = window.getSelection();
+  if (m && sel) {
+    const range = document.createRange();
+    range.setStart(m.node, m.start);
+    range.setEnd(m.node, m.end);
+    range.deleteContents();
+    const pill = makePill(handle, label, svg);
+    const space = document.createTextNode("\u00a0");
+    range.insertNode(space);
+    range.insertNode(pill);
+    range.setStartAfter(space);
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
   typed.value = null;
-  await nextTick();
+  text.value = serialize(el);
   el.focus();
-  el.setSelectionRange(start + put.length, start + put.length);
 }
-async function chooseMachine(m: MachineStatus) {
-  const el = area.value!;
-  const end = el.selectionStart;
-  const start = end - typed.value!.length - 1;
-  text.value = text.value.slice(0, start) + text.value.slice(end).replace(/^ /, "");
-  typed.value = null;
-  emit("pick-machine", m.id);
-  await nextTick();
-  el.focus();
-  el.setSelectionRange(start, start);
+
+function choose(c: Choice) {
+  insertPill(c.handle, c.handle, providerSvg(c.provider));
 }
+
+function chooseMachine(m: MachineStatus) {
+  insertPill(m.name, m.name, machineSvg(m.icon));
+}
+
 function pickAt(idx: number) {
   if (idx < hits.value.length) choose(hits.value[idx]);
   else if (machineHits.value[idx - hits.value.length]) chooseMachine(machineHits.value[idx - hits.value.length]);
+}
+
+function onPaste(e: ClipboardEvent) {
+  e.preventDefault();
+  const plain = e.clipboardData?.getData("text/plain") ?? "";
+  document.execCommand("insertText", false, plain);
+  look();
 }
 
 // ---- Sending ----
@@ -117,18 +209,24 @@ async function go() {
   sending.value = true;
   error.value = "";
   try {
-    const rest = named.value.reduce((t, c) => t.replaceAll(`@${c.handle}`, ""), text.value);
+    let rest = text.value;
+    for (const c of named.value) {
+      rest = rest.replaceAll(`@${c.handle}`, "");
+      if (c.machine_name) rest = rest.replaceAll(`@${c.machine_name}`, "");
+    }
     if (!rest.trim()) throw `Add what ${named.value[0].name} should do.`;
     await props.submit(text.value, to.value, starts.value);
     drafts[draft] = "";
+    if (editor.value) editor.value.innerHTML = "";
   } catch (e) {
     error.value = String(e);
   } finally {
     sending.value = false;
   }
 }
+
 function key(e: KeyboardEvent) {
-  if (e.isComposing || e.keyCode === 229) return; // 229: WebKit's Enter that confirms an input method
+  if (e.isComposing || e.keyCode === 229) return;
   const n = totalHits.value;
   if (n && !(e.key === "Enter" && whole.value && active.value === 0)) {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") active.value = (active.value + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
@@ -141,15 +239,21 @@ function key(e: KeyboardEvent) {
   e.preventDefault();
   go();
 }
-function fit() {
-  const el = area.value;
-  if (!el) return;
-  el.style.height = "auto";
-  el.style.height = `${el.scrollHeight}px`;
-}
-watch(text, () => nextTick(fit));
-watch(() => props.draft, () => { error.value = ""; typed.value = null; area.value?.focus(); });
-onMounted(() => { fit(); area.value?.focus(); });
+
+watch(
+  () => props.draft,
+  async () => {
+    error.value = "";
+    typed.value = null;
+    await nextTick();
+    renderDraft(text.value);
+    editor.value?.focus();
+  },
+);
+onMounted(() => {
+  renderDraft(text.value);
+  editor.value?.focus();
+});
 </script>
 
 <template>
@@ -168,7 +272,7 @@ onMounted(() => { fit(); area.value?.focus(); });
             @mousemove="active = i"
             @mousedown.prevent="choose(c)"
           >
-            <ProviderIcon :provider="c.provider" /><span class="min-w-0 truncate">@{{ c.handle }}</span>
+            <ProviderIcon :provider="c.provider" /><span class="min-w-0 truncate">{{ c.handle }}</span>
             <span class="ml-auto shrink-0 text-xs text-muted-foreground">{{ provider(c) }}</span>
           </div>
         </div>
@@ -184,29 +288,39 @@ onMounted(() => { fit(); area.value?.focus(); });
             @mousemove="active = hits.length + j"
             @mousedown.prevent="chooseMachine(m)"
           >
-            <MachineIcon :icon="m.icon" /><span class="min-w-0 truncate">@{{ m.name }}</span>
+            <MachineIcon :icon="m.icon" /><span class="min-w-0 truncate">{{ m.name }}</span>
             <span class="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums">{{ m.active_agents }} active</span>
           </div>
         </div>
       </div>
     </div>
-    <textarea
-      ref="area"
-      v-model="text"
-      rows="1"
-      aria-label="Message"
-      aria-autocomplete="list"
-      :aria-controls="hits.length ? 'models' : undefined"
-      :aria-activedescendant="hits.length ? `model-${active}` : undefined"
-      :placeholder="placeholder"
-      :readonly="sending"
-      class="scroll block max-h-50 w-full resize-none px-4 pb-1 leading-normal placeholder:text-faint"
-      :class="large ? 'min-h-22 pt-4 text-base' : 'min-h-10 pt-3 text-sm'"
-      @keydown="key"
-      @input="look"
-      @click="look"
-      @blur="typed = null"
-    />
+    <div class="relative">
+      <div
+        v-if="!text"
+        class="pointer-events-none absolute inset-x-4 text-faint select-none"
+        :class="large ? 'top-4 text-base' : 'top-3 text-sm'"
+      >
+        {{ placeholder }}
+      </div>
+      <div
+        ref="editor"
+        :contenteditable="!sending"
+        role="textbox"
+        aria-multiline="true"
+        aria-label="Message"
+        aria-autocomplete="list"
+        :aria-controls="totalHits ? 'models' : undefined"
+        :aria-activedescendant="totalHits ? `model-${active}` : undefined"
+        class="scroll block max-h-50 w-full cursor-text px-4 pb-1 leading-normal whitespace-pre-wrap outline-none select-text [overflow-wrap:anywhere]"
+        :class="large ? 'min-h-22 pt-4 text-base' : 'min-h-10 pt-3 text-sm'"
+        @keydown="key"
+        @input="look"
+        @click="look"
+        @keyup="look"
+        @paste="onPaste"
+        @blur="typed = null"
+      />
+    </div>
     <p v-if="error" role="alert" class="px-4 py-1 text-xs text-destructive select-text">{{ error }}</p>
     <div class="flex min-w-0 items-center gap-1 px-2 pt-1 pb-2">
       <slot />

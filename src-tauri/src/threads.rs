@@ -34,12 +34,14 @@ pub struct Summary {
     pub last: Option<String>,
 }
 
-/// A model a message is addressed to with `@handle`.
+/// A model a message is addressed to with `@handle`, optionally targeting another machine.
 #[derive(Clone, Deserialize)]
 pub struct Target {
     pub provider: Provider,
     pub model: String,
     pub handle: String,
+    #[serde(default)]
+    pub machine_id: Option<i64>,
 }
 
 /// Who gets the conversation, one after the other, once a thread's turn has ended.
@@ -332,7 +334,7 @@ impl Manager {
         } else {
             machines::normalize_remote_folder(folder)?
         };
-        let to = Target { provider, model: model.into(), handle: String::new() };
+        let to = Target { provider, model: model.into(), handle: String::new(), machine_id: Some(machine.id) };
         let id = self.add(&resolved, &to, None, machine.id, text, "", then).await?;
         let s = self.lock();
         Ok(s.summary(s.thread(id)?))
@@ -345,11 +347,35 @@ impl Manager {
             return Err("Choose a model to hand over to.".into());
         }
         let then = to.split_off(1);
-        let (parent, seed) = {
+        let (parent, seed, target_machine_id, target_folder) = {
             let s = self.lock();
-            (s.thread(from)?, transcript(&history(&s.store, from)?))
+            let parent = s.thread(from)?;
+            let seed = transcript(&history(&s.store, from)?);
+            let mid = to[0].machine_id.unwrap_or(parent.machine_id);
+            let folder = if mid == parent.machine_id {
+                parent.folder.clone()
+            } else {
+                // Moving to another machine: reuse its most recent thread folder if any, else `~`.
+                let prev = s
+                    .store
+                    .threads()
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|t| t.machine_id == mid).map(|t| t.folder));
+                prev.unwrap_or_else(|| {
+                    let is_local = s.store.machine(mid).ok().flatten().is_some_and(|m| m.is_local);
+                    if is_local {
+                        std::env::home_dir()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "/".into())
+                    } else {
+                        "~".into()
+                    }
+                })
+            };
+            (parent, seed, mid, folder)
         };
-        let id = self.add(&parent.folder, &to[0], Some(from), parent.machine_id, text, &format!("{seed}\n\n"), then).await?;
+        let _ = parent;
+        let id = self.add(&target_folder, &to[0], Some(from), target_machine_id, text, &format!("{seed}\n\n"), then).await?;
         let s = self.lock();
         s.add(from, "handoff", false, json!({ "text": text.trim(), "thread": id }))?;
         Ok(s.summary(s.thread(id)?))

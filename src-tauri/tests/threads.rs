@@ -25,7 +25,7 @@ fn fake() -> Option<String> {
 }
 
 fn to(provider: Provider, handle: &str) -> Target {
-    Target { provider, model: handle.into(), handle: handle.into() }
+    Target { provider, model: handle.into(), handle: handle.into(), machine_id: None }
 }
 
 fn launch(dir: &Path, path: Option<String>) -> Casper {
