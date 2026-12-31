@@ -15,6 +15,7 @@ const open = ref(false);
 const query = ref("");
 const filter = ref<Provider | "all">("all");
 const expanded = ref<Record<string, boolean>>({});
+const active = ref(0);
 const search = useTemplateRef("search");
 
 const list = computed(() => providersFor(props.machineId).filter((p) => !props.only || p.id === props.only));
@@ -36,6 +37,8 @@ const recent = computed<Choice[]>(() => {
   return out;
 });
 
+const showRecent = computed(() => !query.value.trim() && filter.value === "all" && recent.value.length > 0);
+
 const groups = computed(() => {
   const q = tidy(query.value.trim());
   const activeProviders = list.value.filter((p) => filter.value === "all" || p.id === filter.value);
@@ -56,6 +59,18 @@ const groups = computed(() => {
     .filter((g) => g.rows.length);
 });
 
+/** Flat ordered list of visible selectable choices for keyboard up/down navigation. */
+const flat = computed<Choice[]>(() => [
+  ...(showRecent.value ? recent.value : []),
+  ...groups.value.flatMap((g) => g.rows),
+]);
+
+function groupOffset(gi: number): number {
+  let offset = showRecent.value ? recent.value.length : 0;
+  for (let i = 0; i < gi; i++) offset += groups.value[i].rows.length;
+  return offset;
+}
+
 const cli = (id: Provider) => providersFor(props.machineId).find((p) => p.id === id)?.name ?? id;
 
 function select(c: Choice) {
@@ -63,11 +78,29 @@ function select(c: Choice) {
   open.value = false;
 }
 
+function onSearchKey(e: KeyboardEvent) {
+  const n = flat.value.length;
+  if (!n) return;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    active.value = (active.value + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+    nextTick(() => document.getElementById(`picker-opt-${active.value}`)?.scrollIntoView({ block: "nearest" }));
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    if (flat.value[active.value]) select(flat.value[active.value]);
+  }
+}
+
+watch([query, filter], () => {
+  active.value = 0;
+});
+
 watch(open, async (on) => {
   if (!on) return;
   query.value = "";
   filter.value = props.only ?? "all";
   expanded.value = {};
+  active.value = 0;
   await nextTick();
   search.value?.focus();
 });
@@ -95,9 +128,11 @@ watch(open, async (on) => {
             v-model="query"
             placeholder="Search models…"
             aria-label="Search models"
+            aria-autocomplete="list"
+            :aria-activedescendant="flat.length ? `picker-opt-${active}` : undefined"
             spellcheck="false"
             class="h-6 min-w-0 flex-1 bg-transparent text-xs text-foreground placeholder:text-faint outline-none"
-            @keydown.enter.prevent="groups[0]?.rows[0] && select(groups[0].rows[0])"
+            @keydown="onSearchKey"
           />
         </div>
         <div v-if="!only && list.length > 1 && !query.trim()" class="flex items-center gap-1 border-b px-2 py-1.5">
@@ -120,15 +155,18 @@ watch(open, async (on) => {
             <ProviderIcon :provider="p.id" class="size-3!" />{{ p.name.split(" ")[0] }}
           </button>
         </div>
-        <div class="scroll max-h-72 p-1">
-          <template v-if="!query.trim() && filter === 'all' && recent.length">
+        <div role="listbox" aria-label="Models" class="scroll max-h-72 p-1">
+          <template v-if="showRecent">
             <div class="px-2.5 py-1 text-[11px] text-faint">Recent</div>
             <button
-              v-for="c in recent"
+              v-for="(c, i) in recent"
+              :id="`picker-opt-${i}`"
               :key="`r:${c.provider}:${c.model}`"
               type="button"
-              class="flex h-7 w-full items-center gap-2 rounded-md px-2.5 text-left hover:bg-accent"
-              :class="{ 'bg-active': pick && is(c, pick) }"
+              role="option"
+              :aria-selected="active === i"
+              class="flex h-7 w-full items-center gap-2 rounded-md px-2.5 text-left aria-selected:bg-active"
+              @mousemove="active = i"
               @click="select(c)"
             >
               <ProviderIcon :provider="c.provider" />
@@ -136,14 +174,17 @@ watch(open, async (on) => {
               <Check v-if="pick && is(c, pick)" class="size-3.5 shrink-0 text-live" />
             </button>
           </template>
-          <template v-for="g in groups" :key="g.id">
+          <template v-for="(g, gi) in groups" :key="g.id">
             <div class="px-2.5 pt-2 pb-1 text-[11px] text-faint first:pt-1">{{ g.name }}</div>
             <button
-              v-for="c in g.rows"
+              v-for="(c, ci) in g.rows"
+              :id="`picker-opt-${groupOffset(gi) + ci}`"
               :key="`${c.provider}:${c.model}`"
               type="button"
-              class="flex h-7 w-full items-center gap-2 rounded-md px-2.5 text-left hover:bg-accent"
-              :class="{ 'bg-active': pick && is(c, pick) }"
+              role="option"
+              :aria-selected="active === groupOffset(gi) + ci"
+              class="flex h-7 w-full items-center gap-2 rounded-md px-2.5 text-left aria-selected:bg-active"
+              @mousemove="active = groupOffset(gi) + ci"
               @click="select(c)"
             >
               <ProviderIcon :provider="c.provider" />

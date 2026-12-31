@@ -152,8 +152,53 @@ function look() {
   const el = editor.value;
   if (el) text.value = serialize(el);
   const m = caretMention();
-  typed.value = m ? m.query : null;
-  active.value = 0;
+  const next = m ? m.query : null;
+  if (next !== typed.value) active.value = 0;
+  typed.value = next;
+}
+
+function removeAdjacentPill(): boolean {
+  const el = editor.value;
+  const sel = window.getSelection();
+  if (!el || !sel || !sel.isCollapsed || !sel.rangeCount) return false;
+  const { startContainer, startOffset } = sel.getRangeAt(0);
+
+  const isPill = (n: Node | null): n is HTMLElement =>
+    n instanceof HTMLElement && typeof n.dataset.mention === "string";
+
+  // Case 1: caret directly inside editor right after a pill
+  if (startContainer === el && startOffset > 0) {
+    const prev = el.childNodes[startOffset - 1];
+    if (isPill(prev)) {
+      prev.remove();
+      text.value = serialize(el);
+      return true;
+    }
+    return false;
+  }
+
+  // Case 2: caret in a text node at offset 0 (right after pill) or offset 1 (after the auto-inserted space following a pill)
+  if (startContainer.nodeType === Node.TEXT_NODE) {
+    const t = startContainer as Text;
+    const prev = t.previousSibling;
+    if (startOffset === 0 && isPill(prev)) {
+      prev.remove();
+      text.value = serialize(el);
+      return true;
+    }
+    if (startOffset === 1 && /^[\s\u00a0]$/.test(t.data[0] ?? "") && isPill(prev)) {
+      t.deleteData(0, 1);
+      prev.remove();
+      const range = document.createRange();
+      range.setStart(t, 0);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      text.value = serialize(el);
+      return true;
+    }
+  }
+  return false;
 }
 
 function insertPill(handle: string, label: string, svg: string) {
@@ -229,15 +274,27 @@ function key(e: KeyboardEvent) {
   if (e.isComposing || e.keyCode === 229) return;
   const n = totalHits.value;
   if (n && !(e.key === "Enter" && whole.value && active.value === 0)) {
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") active.value = (active.value + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
-    else if (e.key === "Enter" || e.key === "Tab") pickAt(active.value);
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      active.value = (active.value + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+      nextTick(() => document.getElementById(`model-${active.value}`)?.scrollIntoView({ block: "nearest" }));
+    } else if (e.key === "Enter" || e.key === "Tab") pickAt(active.value);
     else if (e.key === "Escape") typed.value = null;
     else return;
     return e.preventDefault();
   }
+  if (e.key === "Backspace" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (removeAdjacentPill()) {
+      e.preventDefault();
+      return;
+    }
+  }
   if (e.key !== "Enter" || e.shiftKey) return;
   e.preventDefault();
   go();
+}
+function onKeyUp(e: KeyboardEvent) {
+  if (["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)) return;
+  look();
 }
 
 watch(
@@ -316,7 +373,7 @@ onMounted(() => {
         @keydown="key"
         @input="look"
         @click="look"
-        @keyup="look"
+        @keyup="onKeyUp"
         @paste="onPaste"
         @blur="typed = null"
       />
