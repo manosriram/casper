@@ -1,20 +1,23 @@
-pub mod claude;
+mod acp;
+pub mod agent;
+mod claude;
 pub mod store;
 pub mod threads;
 
+use agent::{Info, Provider};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::{Emitter, Manager as _, RunEvent, State};
-use threads::{Manager, Summary, Update};
+use threads::{Manager, Summary, Target, Update};
 
 type App<'a> = State<'a, Arc<Manager>>;
 
 const IDLE: Duration = Duration::from_secs(15 * 60);
 
 #[tauri::command]
-fn models() -> [&'static str; 4] {
-    claude::MODELS
+async fn providers(app: App<'_>) -> Result<Vec<Info>, String> {
+    Ok(app.providers().await)
 }
 
 #[tauri::command]
@@ -28,13 +31,25 @@ async fn open_thread(app: App<'_>, id: i64, updates: Channel<Update>) -> Result<
 }
 
 #[tauri::command]
-async fn create_thread(app: App<'_>, folder: String, model: String, text: String) -> Result<Summary, String> {
-    app.create(&folder, &model, &text).await
+async fn create_thread(
+    app: App<'_>,
+    folder: String,
+    provider: Provider,
+    model: String,
+    text: String,
+    then: Vec<Target>,
+) -> Result<Summary, String> {
+    app.create(&folder, provider, &model, &text, then).await
 }
 
 #[tauri::command]
-async fn send(app: App<'_>, id: i64, text: String) -> Result<(), String> {
-    app.send(id, &text).await
+async fn hand_over(app: App<'_>, from: i64, to: Vec<Target>, text: String) -> Result<Summary, String> {
+    app.hand_over(from, to, &text).await
+}
+
+#[tauri::command]
+async fn send(app: App<'_>, id: i64, text: String, then: Vec<Target>) -> Result<(), String> {
+    app.send(id, &text, then).await
 }
 
 #[tauri::command]
@@ -51,6 +66,13 @@ async fn stop(app: App<'_>, id: i64) -> Result<(), String> {
 #[tauri::command]
 async fn set_model(app: App<'_>, id: i64, model: String) -> Result<(), String> {
     app.set_model(id, &model)
+}
+
+#[tauri::command]
+async fn complete_folder(prefix: String) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || threads::complete_folder(&prefix))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub fn run() {
@@ -78,7 +100,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            models, threads, open_thread, create_thread, send, answer, stop, set_model
+            providers, threads, open_thread, create_thread, hand_over, send, answer, stop, set_model, complete_folder
         ])
         .build(tauri::generate_context!())
         .expect("casper couldn't start")

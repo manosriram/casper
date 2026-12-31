@@ -1,16 +1,21 @@
 <script setup lang="ts">
 import { useEventListener, useResizeObserver } from "@vueuse/core";
+import { ArrowLeft } from "@lucide/vue";
 import { computed, ref, useTemplateRef, watch } from "vue";
-import { answer, items, send, setModel, short, stop, type Thread } from "@/backend";
+import { answer, handOver, items, open, send, setModel, short, stop, threads, type Choice, type Thread } from "@/backend";
+import { pieces } from "@/mentions";
 import Composer from "./Composer.vue";
 import Dot from "./Dot.vue";
+import HandoffCard from "./HandoffCard.vue";
 import Markdown from "./Markdown.vue";
 import ModelPicker from "./ModelPicker.vue";
 import PermissionCard from "./PermissionCard.vue";
 import ToolCard from "./ToolCard.vue";
+import { Button } from "./ui/button";
 
 const props = defineProps<{ thread: Thread }>();
 
+const parent = computed(() => threads.value.find((t) => t.id === props.thread.parent));
 const asks = computed(() => items.value.filter((i) => i.kind === "permission" && i.open));
 /** A tool that waits for permission is already on its card. */
 const shown = computed(() => {
@@ -39,20 +44,27 @@ const scrolled = () => { const v = view.value; if (v) follow = v.scrollHeight - 
 useResizeObserver([column, view], toEnd);
 watch(() => props.thread.id, () => { follow = true; problem.value = ""; });
 
-const submit = (text: string) => { follow = true; return send(props.thread.id, text); };
+const submit = (text: string, to: Choice[], starts: boolean) => {
+  follow = true;
+  return starts ? send(props.thread.id, text, to) : handOver(props.thread.id, to, text);
+};
 </script>
 
 <template>
   <section class="flex min-w-0 flex-1 flex-col">
-    <header class="flex h-11 shrink-0 items-center gap-3 border-b px-6" data-tauri-drag-region>
+    <header class="flex h-11 shrink-0 items-center gap-2 border-b pr-2 pl-6" data-tauri-drag-region>
       <h1 class="pointer-events-none truncate text-sm">{{ thread.title }}</h1>
-      <span class="pointer-events-none shrink-0 truncate text-xs text-muted-foreground">{{ short(thread.folder) }}</span>
+      <span class="pointer-events-none shrink-0 truncate px-2 text-xs text-muted-foreground">{{ short(thread.folder) }}</span>
     </header>
 
     <div ref="view" class="scroll flex-1 px-6 pt-4 pb-2" @scroll.passive="scrolled">
-      <div ref="column" class="mx-auto flex max-w-170 flex-col gap-3 text-sm leading-[1.55] [&>.tool+.tool]:-mt-3">
+      <div ref="column" class="mx-auto flex max-w-170 flex-col gap-3 text-(length:--msg) leading-[1.55] [&>.tool+.tool]:-mt-3">
+        <Button v-if="parent" variant="ghost" size="sm" class="-ml-2 max-w-full self-start text-[13px]" @click="open(parent.id)">
+          <ArrowLeft class="size-3.5" /><span class="truncate">Handed over from {{ parent.title }}, with its conversation</span>
+        </Button>
         <template v-for="i in shown" :key="i.id">
-          <div v-if="i.kind === 'user'" class="mb-1 max-w-[85%] cursor-auto self-end rounded-lg bg-active px-3 py-2 whitespace-pre-wrap select-text [overflow-wrap:anywhere]">{{ i.body.text }}</div>
+          <div v-if="i.kind === 'user' || i.kind === 'handoff'" class="mb-1 max-w-[85%] cursor-auto self-end rounded-lg bg-active px-3 py-2 whitespace-pre-wrap select-text [overflow-wrap:anywhere]"><template v-for="(p, n) in pieces(i.body.text)" :key="n"><strong v-if="p.model" class="text-live">{{ p.text }}</strong><template v-else>{{ p.text }}</template></template></div>
+          <HandoffCard v-if="i.kind === 'handoff'" :id="i.body.thread" />
           <Markdown v-else-if="i.kind === 'text' && i.body.text" :text="i.body.text" :streaming="i.open" />
           <ToolCard v-else-if="i.kind === 'tool'" :body="i.body" :open="i.open" :folder="thread.folder" />
           <PermissionCard
@@ -73,16 +85,19 @@ const submit = (text: string) => { follow = true; return send(props.thread.id, t
     <div class="shrink-0 px-6 pt-2 pb-4">
       <Composer
         :draft="String(thread.id)"
-        placeholder="Reply"
+        placeholder="Reply, or type @ for a model"
+        hands-over
+        :own="thread"
         :busy="thread.status !== 'idle'"
         :submit="submit"
         class="max-w-170"
         @stop="attempt(stop(thread.id))"
       >
         <ModelPicker
-          :model-value="thread.model"
+          :model-value="thread"
+          :only="thread.provider"
           :disabled="thread.status !== 'idle'"
-          @update:model-value="(m) => attempt(setModel(thread.id, m))"
+          @update:model-value="(p) => p && attempt(setModel(thread.id, p.model))"
         />
       </Composer>
     </div>

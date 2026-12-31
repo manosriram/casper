@@ -13,6 +13,12 @@ let ready: Highlighter | undefined;
 const loaded = ref(new Set<string>());
 const asked = new Set<string>();
 
+/** The mockup's code colours, over GitHub's: keywords, functions, and constants left plain. */
+const colorReplacements = {
+  "github-light": { "#d73a49": "#1f66d1", "#6f42c1": "#9c4526", "#005cc5": "#21211f" },
+  "github-dark": { "#f97583": "#7cb0ff", "#b392f0": "#e08a6b", "#79b8ff": "#ecebe8" },
+};
+
 const MAX = 50_000; // characters; longer code stays plain
 
 /** Lines of coloured tokens, or `null` while the language loads or when it isn't known. */
@@ -23,6 +29,7 @@ export function tokens(code: string, lang: string): ThemedToken[][] | null {
       lang: lang as BundledLanguage,
       themes: { light: "github-light", dark: "github-dark" },
       defaultColor: false,
+      colorReplacements,
     }).tokens;
   if (!asked.has(lang)) {
     asked.add(lang);

@@ -14,7 +14,7 @@ casper brings Claude Code, OpenCode and Antigravity into a single chat interface
 - **Concurrent threads.** Run dozens of agents side by side. Threads that need approval move to the top.
 - **Structured output.** Messages, tool calls and file diffs are rendered natively instead of as terminal output.
 - **Explicit permissions.** Review the exact command or edit before approving or denying it.
-- **Model handoff.** Mention a model, such as `@opus`, to continue in a linked thread with the conversation's context.
+- **Model handoff.** Mention a model, such as `@opus` or `@opus-5-5`, to continue in a linked thread with the conversation's context. Mention several and they take turns in that order.
 - **Remote machines.** Run agents on any host reachable over Tailscale and SSH. Only the agent CLI is required on the host.
 - **Shared integrations.** Connect a service once and make it available to every agent through MCP.
 - **Live preview.** View the application an agent is building next to the conversation.
@@ -34,7 +34,7 @@ The Rust core starts each CLI, translates its native protocol into a common set 
 | Agent | Protocol |
 | --- | --- |
 | Claude Code | `stream-json` over stdio |
-| OpenCode | HTTP and server-sent events |
+| OpenCode | Agent Client Protocol over stdio |
 | Antigravity | Agent Client Protocol over stdio |
 
 ## Security
@@ -48,9 +48,9 @@ The Rust core starts each CLI, translates its native protocol into a common set 
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| 1 | Desktop application with local Claude Code threads | Next |
-| 2 | OpenCode, Antigravity and model handoff | Planned |
-| 3 | Remote machines over SSH | Planned |
+| 1 | Desktop application with local Claude Code threads | Done |
+| 2 | OpenCode, Antigravity and model handoff | Done |
+| 3 | Remote machines over SSH | Next |
 | 4 | Integrations, starting with Backrest and Immich | Planned |
 | 5 | Live preview for web, Android and desktop applications | Planned |
 

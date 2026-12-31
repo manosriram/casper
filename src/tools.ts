@@ -1,4 +1,4 @@
-import { FilePen, FileText, Globe, Search, SquareTerminal, Workflow, Wrench } from "@lucide/vue";
+import { File, Globe, Pencil, Search, SquareTerminal, Workflow, Wrench } from "@lucide/vue";
 import type { Hunk, ToolBody } from "./backend";
 
 type Look = { icon: typeof Wrench; doing: string; done: string; what: string };
@@ -10,12 +10,12 @@ export function look({ name, input }: ToolBody, folder: string): Look {
     case "Bash":
       return { icon: SquareTerminal, doing: "Running", done: "Ran", what: String(input.command ?? "") };
     case "Read":
-      return { icon: FileText, doing: "Reading", done: "Read", what: path };
+      return { icon: File, doing: "Reading", done: "Read", what: path };
     case "Edit":
     case "NotebookEdit":
-      return { icon: FilePen, doing: "Editing", done: "Edited", what: path };
+      return { icon: Pencil, doing: "Editing", done: "Edited", what: path };
     case "Write":
-      return { icon: FilePen, doing: "Writing", done: "Wrote", what: path };
+      return { icon: Pencil, doing: "Writing", done: "Wrote", what: path };
     case "Grep":
     case "Glob":
       return { icon: Search, doing: "Searching", done: "Searched", what: String(input.pattern ?? "") };
@@ -36,7 +36,7 @@ export function look({ name, input }: ToolBody, folder: string): Look {
 /** The change an edit asks to make, before there is a real diff. */
 export function proposed({ name, input }: ToolBody): Hunk[] | null {
   const lines = (s: unknown, sign: string) => (s ? String(s).replace(/\n$/, "").split("\n").map((l) => sign + l) : []);
-  if (name === "Edit") return [{ lines: [...lines(input.old_string, "-"), ...lines(input.new_string, "+")] }];
-  if (name === "Write") return [{ lines: lines(input.content, "+") }];
+  if (name === "Edit" && "new_string" in input) return [{ lines: [...lines(input.old_string, "-"), ...lines(input.new_string, "+")] }];
+  if (name === "Write" && "content" in input) return [{ lines: lines(input.content, "+") }];
   return null;
 }

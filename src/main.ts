@@ -1,6 +1,7 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { createApp } from "vue";
 import App from "./App.vue";
+import "./prefs";
 import "./style.css";
 
 // Links in replies open in the browser. The app itself never navigates.

@@ -1,8 +1,8 @@
 //! Threads and the CLI processes behind them. Knows nothing about Tauri, so tests can run it against a fake CLI.
 
-use crate::claude::{self, Event};
+use crate::agent::{Agent, Event, Info, Provider, SESSION_LOST, own_session};
 use crate::store::{Item, Store, Thread};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,22 @@ pub struct Summary {
     #[serde(flatten)]
     pub thread: Thread,
     pub status: Status,
+    /// What a linked thread said last, for the card in the thread it came from.
+    pub last: Option<String>,
+}
+
+/// A model a message is addressed to with `@handle`.
+#[derive(Clone, Deserialize)]
+pub struct Target {
+    pub provider: Provider,
+    pub model: String,
+    pub handle: String,
+}
+
+/// Who gets the conversation, one after the other, once a thread's turn has ended.
+struct Next {
+    text: String,
+    to: Vec<Target>,
 }
 
 /// What the open thread streams to the UI. The first message is always `Items`.
@@ -49,6 +65,7 @@ struct Live {
     /// Tells this process from an earlier one of the same thread.
     generation: u64,
     pid: i32,
+    agent: Box<dyn Agent>,
     stdin: mpsc::UnboundedSender<Value>,
     busy: bool,
     stopping: bool,
@@ -59,18 +76,29 @@ struct Live {
     asks: HashMap<String, Item>,
 }
 
+impl Live {
+    /// Sends what `f` has the agent say. If the process just died, `exited` ends the turn.
+    fn tell(&mut self, f: impl FnOnce(&mut dyn Agent) -> Vec<Value>) {
+        for m in f(self.agent.as_mut()) {
+            let _ = self.stdin.send(m);
+        }
+    }
+}
+
 struct State {
     store: Store,
     live: HashMap<i64, Live>,
     open: Option<(i64, Sink)>,
     generation: u64,
+    // ponytail: in memory, so a crash forgets who was next. Move to the store if chains get long.
+    next: HashMap<i64, Next>,
+    /// Threads whose turn ended with someone waiting.
+    ready: Vec<(i64, Next)>,
 }
 
 pub struct Manager {
     state: Mutex<State>,
     on_status: OnStatus,
-    /// Set in tests; otherwise found on the login shell's `PATH`.
-    claude: Option<PathBuf>,
     path: OnceCell<String>,
 }
 
@@ -89,6 +117,11 @@ impl State {
             Some(l) if l.busy => Status::Working,
             _ => Status::Idle,
         }
+    }
+
+    fn summary(&self, thread: Thread) -> Summary {
+        let last = thread.parent.and_then(|_| self.store.last_text(thread.id).ok().flatten());
+        Summary { status: self.status(thread.id), last: last.map(|t| t.chars().take(300).collect()), thread }
     }
 
     fn show(&self, id: i64, update: Update) {
@@ -122,16 +155,23 @@ impl State {
         for item in left {
             self.close(id, item)?;
         }
+        let next = self.next.remove(&id);
+        let missed = next.as_ref().map(|n| format!("Not passed on to {}.", handles(&n.to)));
         if stopped {
-            self.add(id, "note", false, json!({ "text": "Stopped" }))?;
+            let text = missed.map_or("Stopped".into(), |m| format!("Stopped. {m}"));
+            self.add(id, "note", false, json!({ "text": text }))?;
         } else if let Some(e) = error {
-            let text = if claude::session_lost(&e) {
+            let text = if e.contains(SESSION_LOST) {
                 self.store.set_session(id, None).map_err(err)?;
-                "Claude Code no longer has this conversation. Your next message starts a new one.".into()
+                let name = self.thread(id)?.provider.name();
+                format!("{name} no longer has this conversation. Your next message starts a new one.")
             } else {
                 e
             };
+            let text = missed.map_or(text.clone(), |m| format!("{text}\n{m}"));
             self.add(id, "note", false, json!({ "text": text, "error": true }))?;
+        } else if let Some(n) = next {
+            self.ready.push((id, n));
         }
         Ok(())
     }
@@ -149,7 +189,7 @@ impl State {
     fn handle(&mut self, id: i64, event: Event) -> Res<()> {
         let Some(l) = self.live.get_mut(&id) else { return Ok(()) };
         // The CLI can also start a turn itself, for example when a background command finishes.
-        if matches!(event, Event::TextStart | Event::ToolStarted { .. } | Event::Permission { .. }) {
+        if matches!(event, Event::TextStart | Event::Tool { .. } | Event::Permission { .. }) {
             l.busy = true;
         }
         match event {
@@ -174,7 +214,16 @@ impl State {
                     self.close(id, item)?;
                 }
             }
-            Event::ToolStarted { id: tool, name, input } => {
+            Event::Tool { id: tool, name, input } => {
+                if let Some(item) = l.tools.get_mut(&tool) {
+                    if item.body["name"] != name.as_str() || item.body["input"] != input {
+                        (item.body["name"], item.body["input"]) = (name.into(), input);
+                        let item = item.clone();
+                        self.store.save_item(&item).map_err(err)?;
+                        self.show(id, Update::Item { item });
+                    }
+                    return Ok(());
+                }
                 let item = self.add(id, "tool", true, json!({ "tool_id": tool, "name": name, "input": input }))?;
                 if let Some(l) = self.live.get_mut(&id) {
                     l.tools.insert(tool, item);
@@ -188,8 +237,8 @@ impl State {
                     self.close(id, item)?;
                 }
             }
-            Event::Permission { request, tool_id, tool, input, why } => {
-                let body = json!({ "tool_id": tool_id, "name": tool, "input": input, "why": why });
+            Event::Permission { request, tool_id, name, input, patch, why } => {
+                let body = json!({ "tool_id": tool_id, "name": name, "input": input, "patch": patch, "why": why });
                 let item = self.add(id, "permission", true, body)?;
                 if let Some(l) = self.live.get_mut(&id) {
                     l.asks.insert(request, item);
@@ -200,19 +249,21 @@ impl State {
                     self.close(id, item)?;
                 }
             }
-            Event::Unsupported { request, what } => {
-                let _ = l.stdin.send(claude::unsupported(&request, &what));
-            }
             Event::TurnEnded { error } => self.finish(id, error)?,
+            Event::Broken { error } => {
+                self.finish(id, Some(error))?;
+                self.kill(id);
+            }
         }
         Ok(())
     }
 }
 
 impl Manager {
-    pub fn new(store: Store, claude: Option<PathBuf>, on_status: OnStatus) -> Arc<Self> {
-        let state = State { store, live: HashMap::new(), open: None, generation: 0 };
-        Arc::new(Self { state: Mutex::new(state), on_status, claude, path: OnceCell::new() })
+    /// `path` is where to look for the CLIs. Without it, that's the login shell's `PATH`.
+    pub fn new(store: Store, path: Option<String>, on_status: OnStatus) -> Arc<Self> {
+        let state = State { store, live: HashMap::new(), open: None, generation: 0, next: HashMap::new(), ready: vec![] };
+        Arc::new(Self { state: Mutex::new(state), on_status, path: OnceCell::new_with(path) })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -231,14 +282,14 @@ impl Manager {
 
     fn announce(&self, s: &State, id: i64) {
         if let Ok(thread) = s.thread(id) {
-            (self.on_status)(Summary { thread, status: s.status(id) });
+            (self.on_status)(s.summary(thread));
         }
     }
 
     pub fn threads(&self) -> Res<Vec<Summary>> {
         let s = self.lock();
         let all = s.store.threads().map_err(err)?;
-        Ok(all.into_iter().map(|thread| Summary { status: s.status(thread.id), thread }).collect())
+        Ok(all.into_iter().map(|t| s.summary(t)).collect())
     }
 
     /// Streams this thread to `sink`, in place of the one that was open.
@@ -257,28 +308,74 @@ impl Manager {
         Ok(())
     }
 
-    pub async fn create(self: &Arc<Self>, folder: &str, model: &str, text: &str) -> Res<Summary> {
-        let folder = resolve(folder)?;
-        check_model(model)?;
-        let title: String = text.trim().lines().next().unwrap_or_default().chars().take(60).collect();
-        let id = self.lock().store.add_thread(&title, &folder, model).map_err(err)?;
-        if let Err(e) = self.send(id, text).await {
+    /// `then` are the models that take over afterwards, in order.
+    pub async fn create(
+        self: &Arc<Self>,
+        folder: &str,
+        provider: Provider,
+        model: &str,
+        text: &str,
+        then: Vec<Target>,
+    ) -> Res<Summary> {
+        let to = Target { provider, model: model.into(), handle: String::new() };
+        let id = self.add(&resolve(folder)?, &to, None, text, "", then).await?;
+        let s = self.lock();
+        Ok(s.summary(s.thread(id)?))
+    }
+
+    /// Opens a linked thread with the first of `to`, which gets this conversation and `text`. When its turn ends, it hands
+    /// over to the next one in the same way.
+    pub async fn hand_over(self: &Arc<Self>, from: i64, mut to: Vec<Target>, text: &str) -> Res<Summary> {
+        if to.is_empty() {
+            return Err("Choose a model to hand over to.".into());
+        }
+        let then = to.split_off(1);
+        let (parent, seed) = {
+            let s = self.lock();
+            (s.thread(from)?, transcript(&history(&s.store, from)?))
+        };
+        let id = self.add(&parent.folder, &to[0], Some(from), text, &format!("{seed}\n\n"), then).await?;
+        let s = self.lock();
+        s.add(from, "handoff", false, json!({ "text": text.trim(), "thread": id }))?;
+        Ok(s.summary(s.thread(id)?))
+    }
+
+    /// A new thread that shows `text`, and sends it after `seed`. Nothing is kept if it can't start.
+    async fn add(
+        self: &Arc<Self>,
+        folder: &str,
+        to: &Target,
+        parent: Option<i64>,
+        text: &str,
+        seed: &str,
+        then: Vec<Target>,
+    ) -> Res<i64> {
+        check_model(&to.model)?;
+        let ask = text.trim();
+        let title = ask.strip_prefix(&format!("@{} ", to.handle)).unwrap_or(ask);
+        let title: String = title.trim().lines().next().unwrap_or_default().chars().take(60).collect();
+        let id = self.lock().store.add_thread(&title, folder, to.provider, &to.model, parent).map_err(err)?;
+        if let Err(e) = self.say(id, text, &format!("{seed}{}", brief(text, &to.handle, &then)), then).await {
             let _ = self.lock().store.delete_thread(id);
             return Err(e);
         }
-        let s = self.lock();
-        Ok(Summary { thread: s.thread(id)?, status: s.status(id) })
+        Ok(id)
     }
 
-    pub async fn send(self: &Arc<Self>, id: i64, text: &str) -> Res<()> {
+    pub async fn send(self: &Arc<Self>, id: i64, text: &str, then: Vec<Target>) -> Res<()> {
+        self.say(id, text, &brief(text, "", &then), then).await
+    }
+
+    async fn say(self: &Arc<Self>, id: i64, text: &str, prompt: &str, then: Vec<Target>) -> Res<()> {
         let text = text.trim();
         if text.is_empty() {
             return Err("Write a message first.".into());
         }
+        then.iter().try_for_each(|t| check_model(&t.model))?;
         let path = self.path().await;
         let mut s = self.lock();
         if s.live.get(&id).is_some_and(|l| l.busy) {
-            return Err("Claude Code is still working on the last message.".into());
+            return Err("The agent is still working on the last message.".into());
         }
         if !s.live.contains_key(&id) {
             self.start(&mut s, id, path)?;
@@ -287,7 +384,10 @@ impl Manager {
         s.store.touch(id).map_err(err)?;
         if let Some(l) = s.live.get_mut(&id) {
             l.busy = true;
-            let _ = l.stdin.send(claude::user(text)); // if the process just died, `exited` ends the turn
+            l.tell(|a| a.prompt(prompt.trim()));
+        }
+        if !then.is_empty() {
+            s.next.insert(id, Next { text: text.into(), to: then });
         }
         self.announce(&s, id);
         Ok(())
@@ -300,7 +400,7 @@ impl Manager {
             let l = s.live.get_mut(&id).ok_or_else(gone)?;
             let request = l.asks.iter().find(|(_, i)| i.id == item).map(|(r, _)| r.clone()).ok_or_else(gone)?;
             let mut item = l.asks.remove(&request).ok_or_else(gone)?;
-            let _ = l.stdin.send(claude::answer(&request, allow, &item.body["input"]));
+            l.tell(|a| a.answer(&request, allow, &item.body["input"]));
             item.body["allowed"] = allow.into();
             s.close(id, item)
         })
@@ -310,7 +410,7 @@ impl Manager {
         let mut s = self.lock();
         let Some(l) = s.live.get_mut(&id).filter(|l| l.busy && !l.stopping) else { return };
         l.stopping = true;
-        let _ = l.stdin.send(claude::interrupt());
+        l.tell(|a| a.interrupt());
         // If it doesn't settle, end the process. The next message resumes the session.
         let (this, generation) = (self.clone(), l.generation);
         tokio::spawn(async move {
@@ -335,6 +435,14 @@ impl Manager {
         s.kill(id); // the next message resumes the session on the new model
         self.announce(&s, id);
         Ok(())
+    }
+
+    /// What each CLI on this machine offers.
+    pub async fn providers(&self) -> Vec<Info> {
+        let path = self.path().await;
+        let [a, b, c] = Provider::ALL;
+        let (a, b, c) = tokio::join!(a.probe(path), b.probe(path), c.probe(path));
+        vec![a, b, c]
     }
 
     /// Ends processes that have been idle for `max`.
@@ -366,25 +474,19 @@ impl Manager {
         if !Path::new(&t.folder).is_dir() {
             return Err(format!("The folder {} no longer exists.", t.folder));
         }
-        let bin = self.claude.clone().or_else(|| claude::find(path)).ok_or("Claude Code isn't installed on this Mac.")?;
-        let mut cmd = Command::new(bin);
-        cmd.args(claude::args(&t.model, t.session.as_deref()))
+        let name = t.provider.name();
+        let (args, agent) = t.provider.agent(&t.folder, &t.model, t.session.as_deref());
+        let mut child = t
+            .provider
+            .command(path)?
+            .args(args)
             .current_dir(&t.folder)
-            .env("PATH", path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (name, _) in std::env::vars_os() {
-            if name.to_str().is_some_and(claude::is_session_var) {
-                cmd.env_remove(name);
-            }
-        }
-        own_session(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| format!("Couldn't start Claude Code: {e}"))?;
+            .spawn()
+            .map_err(|e| format!("Couldn't start {name}: {e}"))?;
         let (Some(mut stdin), Some(stdout), Some(mut stderr), Some(pid)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take(), child.id())
         else {
-            return Err("Couldn't start Claude Code.".into());
+            return Err(format!("Couldn't start {name}."));
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
@@ -395,12 +497,11 @@ impl Manager {
                 }
             }
         });
-        let _ = tx.send(claude::initialize());
-
         s.generation += 1;
         let generation = s.generation;
-        let live = Live {
+        let mut live = Live {
             generation,
+            agent,
             pid: pid as i32,
             stdin: tx,
             busy: false,
@@ -410,6 +511,7 @@ impl Manager {
             tools: HashMap::new(),
             asks: HashMap::new(),
         };
+        live.tell(|a| a.begin());
         s.live.insert(id, live);
 
         let this = self.clone();
@@ -436,31 +538,42 @@ impl Manager {
             // Read what it said last, without waiting for anything it left running.
             let _ = timeout(Duration::from_secs(1), out).await;
             let said = timeout(Duration::from_secs(1), errors).await.ok().and_then(Result::ok).unwrap_or_default();
-            this.exited(id, generation, &said);
+            let error = if said.is_empty() { format!("{name} stopped unexpectedly.") } else { said };
+            this.exited(id, generation, error);
         });
         Ok(())
     }
 
-    fn received(&self, id: i64, generation: u64, m: &Value) {
+    fn received(self: &Arc<Self>, id: i64, generation: u64, m: &Value) {
         let mut s = self.lock();
         if s.live.get(&id).is_none_or(|l| l.generation != generation) {
             return;
         }
         self.watch(&mut s, id, |s| {
-            for event in claude::parse(m) {
+            let Some(l) = s.live.get_mut(&id) else { return };
+            let (events, replies) = l.agent.receive(m);
+            l.tell(|_| replies);
+            for event in events {
                 report(s.handle(id, event));
             }
         });
+        for (from, next) in std::mem::take(&mut s.ready) {
+            let this = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = this.hand_over(from, next.to, &next.text).await {
+                    report(this.lock().add(from, "note", false, json!({ "text": e, "error": true })).map(drop));
+                }
+            });
+        }
     }
 
-    fn exited(&self, id: i64, generation: u64, said: &str) {
+    fn exited(&self, id: i64, generation: u64, error: String) {
         let mut s = self.lock();
         if s.live.get(&id).is_none_or(|l| l.generation != generation) {
             return; // casper ended it
         }
         self.watch(&mut s, id, |s| {
-            let error = if said.is_empty() { "Claude Code stopped unexpectedly." } else { said };
-            report(s.finish(id, Some(error.into())));
+            report(s.finish(id, Some(error)));
             s.live.remove(&id);
         });
     }
@@ -470,9 +583,6 @@ impl Manager {
         self.path
             .get_or_init(|| async {
                 let fallback = std::env::var("PATH").unwrap_or_default();
-                if self.claude.is_some() {
-                    return fallback;
-                }
                 let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
                 let mut cmd = Command::new(shell);
                 cmd.args(["-ilc", "printf '\\n__PATH__%s\\n' \"$PATH\""])
@@ -491,17 +601,6 @@ impl Manager {
     }
 }
 
-/// Puts the child in its own session, so its whole process group can be signalled and it never touches our terminal.
-fn own_session(cmd: &mut Command) {
-    // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-}
-
 fn signal(pid: i32, sig: i32) {
     // SAFETY: plain system call. `pid` leads its own process group (see `own_session`); if it's gone this does nothing.
     unsafe {
@@ -515,8 +614,79 @@ fn report(r: Res<()>) {
     }
 }
 
+/// Model ids go on a command line, so they can't look like an option.
 fn check_model(model: &str) -> Res<()> {
-    if claude::MODELS.contains(&model) { Ok(()) } else { Err(format!("Unknown model: {model}")) }
+    let fine = |c: char| c.is_ascii_alphanumeric() || "-_./:[]@".contains(c);
+    if model.starts_with(|c: char| c.is_ascii_alphanumeric()) && model.chars().all(fine) {
+        return Ok(());
+    }
+    Err(format!("Not a model: {model}"))
+}
+
+fn handles(to: &[Target]) -> String {
+    to.iter().map(|t| format!("@{}", t.handle)).collect::<Vec<_>>().join(", ")
+}
+
+/// What a model gets to read: `text`, and which part of it is meant for it when the text names models.
+fn brief(text: &str, handle: &str, then: &[Target]) -> String {
+    let text = text.trim();
+    if handle.is_empty() && then.is_empty() {
+        return text.into();
+    }
+    let mut note = match handle {
+        "" => "You are the first to work on the message below.".into(),
+        h => format!("You are @{h} in the message below."),
+    };
+    if !then.is_empty() {
+        note += &format!(" When your turn ends, casper hands the conversation over to {}, in that order.", handles(then));
+    }
+    note += " Do only your own part. Other models named in it have had their turn or get it after you, so don't call them yourself.";
+    format!("<casper>\n{note}\n</casper>\n\n{text}")
+}
+
+/// A thread's items, after those of the threads it was handed over from.
+fn history(store: &Store, id: i64) -> Res<Vec<Item>> {
+    let mut all = store.items(id).map_err(err)?;
+    let mut child = id;
+    while let Some(parent) = store.thread(child).map_err(err)?.and_then(|t| t.parent) {
+        let mut before = store.items(parent).map_err(err)?;
+        if let Some(i) = before.iter().position(|i| i.kind == "handoff" && i.body["thread"] == child) {
+            before.truncate(i);
+        }
+        before.append(&mut all);
+        (all, child) = (before, parent);
+    }
+    Ok(all)
+}
+
+const TRANSCRIPT: usize = 24_000;
+
+/// The conversation so far for a model that wasn't there: as many of the latest messages as fit.
+fn transcript(items: &[Item]) -> String {
+    let mut lines = vec![];
+    let mut size = 0;
+    for i in items.iter().rev() {
+        let (b, text) = (&i.body, i.body["text"].as_str().unwrap_or_default());
+        let line = match i.kind.as_str() {
+            "user" | "handoff" => format!("User: {text}"),
+            "text" if !text.is_empty() => format!("Agent: {text}"),
+            "tool" => {
+                let what = ["command", "file_path", "pattern", "url"].iter().find_map(|k| b["input"][k].as_str());
+                format!("(used {} {})", b["name"].as_str().unwrap_or("a tool"), what.unwrap_or_default())
+            }
+            _ => continue,
+        };
+        size += line.len();
+        if size > TRANSCRIPT && !lines.is_empty() {
+            break;
+        }
+        lines.push(line.chars().take(TRANSCRIPT).collect::<String>());
+    }
+    lines.reverse();
+    format!(
+        "<conversation_so_far>\nYou are taking over from another agent in this folder. What was said so far:\n\n{}\n</conversation_so_far>",
+        lines.join("\n\n")
+    )
 }
 
 /// A typed path as a full one. `~` is the home folder.
@@ -535,4 +705,63 @@ fn resolve(folder: &str) -> Res<String> {
         Ok(p) if p.is_dir() => Ok(p.to_string_lossy().into_owned()),
         _ => Err(format!("There's no folder at {folder}.")),
     }
+}
+
+/// Subfolders matching a typed path prefix, starting from `/` when empty or relative.
+pub fn complete_folder(prefix: &str) -> Vec<String> {
+    let raw = prefix.trim();
+    let expanded = if raw.is_empty() {
+        "/".to_string()
+    } else if raw == "~" {
+        let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let mut s = home.to_string_lossy().into_owned();
+        if !s.ends_with('/') {
+            s.push('/');
+        }
+        s
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let base = home.to_string_lossy();
+        format!("{}/{}", base.trim_end_matches('/'), rest)
+    } else if raw.starts_with('/') {
+        raw.to_string()
+    } else {
+        format!("/{raw}")
+    };
+
+    let (dir, needle) = if expanded.ends_with('/') {
+        (PathBuf::from(&expanded), "")
+    } else {
+        let idx = expanded.rfind('/').unwrap_or(0);
+        let parent = if idx == 0 { "/" } else { &expanded[..idx] };
+        (PathBuf::from(parent), &expanded[idx + 1..])
+    };
+
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return vec![];
+    };
+    let show_hidden = needle.starts_with('.');
+    let needle_lower = needle.to_lowercase();
+
+    let mut found: Vec<(bool, String, String)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
+                return None;
+            }
+            let lower = name.to_lowercase();
+            if !needle.is_empty() && !lower.starts_with(&needle_lower) {
+                return None;
+            }
+            let path = e.path();
+            if !path.is_dir() {
+                return None;
+            }
+            Some((!name.starts_with(needle), lower, path.to_string_lossy().into_owned()))
+        })
+        .collect();
+
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().take(50).map(|(_, _, p)| p).collect()
 }

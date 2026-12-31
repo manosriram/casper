@@ -2,10 +2,33 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { computed, reactive, ref } from "vue";
+import { prefs, stored } from "./prefs";
 
 export type Status = "permission" | "working" | "idle";
-export type Thread = { id: number; title: string; folder: string; model: string; status: Status };
-export type Hunk = { oldStart?: number; newStart?: number; lines: string[] };
+export type Provider = "claude" | "opencode" | "antigravity";
+export type Thread = {
+  id: number;
+  title: string;
+  folder: string;
+  provider: Provider;
+  model: string;
+  status: Status;
+  /** The thread this one was handed over from. */
+  parent: number | null;
+  /** What a linked thread said last. */
+  last: string | null;
+};
+export type ProviderInfo = {
+  id: Provider;
+  name: string;
+  path: string | null;
+  version: string | null;
+  models: { id: string; name: string; alias?: string | null }[];
+  problem: string | null;
+};
+/** A model that can be used now. `handle` is what `@` calls it, `alias` a short name its CLI has for it. */
+export type Choice = { provider: Provider; model: string; name: string; handle: string; alias?: string | null };
+export type Hunk = { path?: string; oldStart?: number; newStart?: number; lines: string[] };
 export type ToolBody = {
   tool_id: string;
   name: string;
@@ -20,6 +43,7 @@ export type Item =
   | Of<"user", { text: string }>
   | Of<"text", { text: string }>
   | Of<"note", { text: string; error?: boolean }>
+  | Of<"handoff", { text: string; thread: number }>
   | Of<"tool", ToolBody>
   | Of<"permission", PermissionBody>;
 type Update =
@@ -28,11 +52,44 @@ type Update =
   | { type: "text"; id: number; delta: string };
 
 export const threads = ref<Thread[]>([]);
-export const models = ref<string[]>([]);
 /** The open thread's id, or `null` on New Thread. */
 export const current = ref<number | null>(null);
 export const thread = computed(() => threads.value.find((t) => t.id === current.value));
 export const items = ref<Item[]>([]);
+/** The open page of Settings, if any. */
+export const settings = ref<"appearance" | "general" | "providers" | "about" | null>(null);
+
+/** What the CLIs offer. Asking takes seconds, so the last answer shows until there's a new one. */
+export const providers = ref<ProviderInfo[]>(stored("providers", []));
+export const checking = ref(false);
+export async function checkProviders() {
+  if (checking.value) return;
+  checking.value = true;
+  try {
+    providers.value = await invoke<ProviderInfo[]>("providers");
+    localStorage.setItem("providers", JSON.stringify(providers.value));
+  } finally {
+    checking.value = false;
+  }
+}
+
+export const choices = computed<Choice[]>(() => {
+  const all = providers.value
+    .filter((p) => !p.problem && !prefs.off.includes(p.id))
+    .flatMap((p) => p.models.map((m) => ({ provider: p.id, model: m.id, name: m.name, alias: m.alias })));
+  // `claude-opus-5-6` is `@opus-5-6`. If two CLIs have the same model, the later one keeps its full id.
+  const taken = new Set<string | null | undefined>(all.map((c) => c.alias));
+  return all.map((c) => {
+    const id = c.model.toLowerCase().replace(/[^\w./:-]+/g, "-").replace(/\W+$/, "");
+    const brief = id.split("/").pop()!.replace(/^claude-/, "").replace(/-\d{8}$/, "");
+    const handle = [brief, id].find((h) => !taken.has(h)) ?? `${c.provider}/${id}`;
+    taken.add(handle);
+    return { ...c, handle };
+  });
+});
+export const nameOf = (provider: Provider, model: string) =>
+  providers.value.find((p) => p.id === provider)?.models.find((m) => m.id === model || m.alias === model)?.name ?? model.split("/").pop()!;
+
 /** Unsent text, by thread id (`new` for New Thread). */
 export const drafts = reactive<Record<string, string>>({});
 
@@ -48,12 +105,14 @@ function put(t: Thread) {
 
 export async function load() {
   await listen<Thread>("thread", (e) => put(e.payload));
-  [threads.value, models.value] = await Promise.all([invoke<Thread[]>("threads"), invoke<string[]>("models")]);
+  threads.value = await invoke<Thread[]>("threads");
+  checkProviders().catch(console.error);
 }
 
 let channel: Channel<Update> | undefined;
 
 export async function open(id: number | null) {
+  settings.value = null;
   if (id === current.value && id !== null) return;
   current.value = id;
   items.value = [];
@@ -88,15 +147,20 @@ export async function open(id: number | null) {
   await invoke("open_thread", { id, updates: c });
 }
 
-export async function create(folder: string, model: string, text: string) {
-  const t = await invoke<Thread>("create_thread", { folder, model, text });
+export type Pick = { provider: Provider; model: string };
+
+export async function create(folder: string, { provider, model }: Pick, text: string, then: Choice[]) {
+  const t = await invoke<Thread>("create_thread", { folder, provider, model, text, then });
   if (!threads.value.some((x) => x.id === t.id)) put(t);
   return t.id;
 }
-export const send = (id: number, text: string) => invoke("send", { id, text });
+/** Opens a linked thread with the first model. Each of the others takes over when the one before is done. */
+export const handOver = (from: number, to: Choice[], text: string) => invoke("hand_over", { from, to, text });
+export const send = (id: number, text: string, then: Choice[]) => invoke("send", { id, text, then });
 export const answer = (id: number, item: number, allow: boolean) => invoke("answer", { id, item, allow });
 export const stop = (id: number) => invoke("stop", { id });
 export const setModel = (id: number, model: string) => invoke("set_model", { id, model });
+export const completeFolder = (prefix: string) => invoke<string[]>("complete_folder", { prefix });
 
 /** `/Users/me/code/site` as `~/code/site`. */
 export const short = (path: string) => path.replace(/^\/(Users|home)\/[^/]+/, "~");

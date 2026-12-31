@@ -1,48 +1,106 @@
 <script setup lang="ts">
-import { ChevronDown, Folder } from "@lucide/vue";
-import { computed, nextTick, ref, useTemplateRef } from "vue";
-import { create, open, short, threads } from "@/backend";
+import { ChevronDown, ChevronRight, Folder } from "@lucide/vue";
+import { computed, nextTick, ref, useTemplateRef, watch } from "vue";
+import { completeFolder, create, open, short, threads, type Choice, type Pick } from "@/backend";
+import { startWith } from "@/start";
 import Composer from "./Composer.vue";
 import ModelPicker from "./ModelPicker.vue";
 import { Button } from "./ui/button";
 
 const recent = computed(() => [...new Set(threads.value.map((t) => t.folder))].slice(0, 6));
-const model = ref(threads.value[0]?.model ?? "opus");
+const chosen = ref<Pick>();
+const model = computed({ get: () => chosen.value ?? startWith(), set: (v) => (chosen.value = v) });
 const folder = ref(recent.value[0] ?? "");
 const picking = ref(false);
 const typed = ref("");
+const inside = ref<string[]>([]);
+const active = ref(0);
+const problem = ref("");
 const path = useTemplateRef("path");
+let req = 0;
+
+const plain = (f: string) => short(f.trim()).replace(/(.)\/+$/, "$1");
+/** What's typed, then folders used before, then the ones it could go on to. */
+const rows = computed(() => {
+  const q = plain(typed.value);
+  const used = recent.value.filter((f) => short(f).toLowerCase().includes(q.toLowerCase()) || f.toLowerCase().includes(q.toLowerCase()));
+  const more = inside.value.filter((f) => !used.includes(f) && short(f) !== q);
+  const own = /^[~/]/.test(q) && !used.some((f) => short(f) === q) ? [q] : [];
+  return [
+    ...own.map((path) => ({ path, note: "Use this path" })),
+    ...used.map((path) => ({ path, note: "Recent" })),
+    ...more.map((path) => ({ path, note: "" })),
+  ];
+});
+const shown = (f: string) => (typed.value.trim().startsWith("/") ? f : short(f));
+
+async function loadFolders(v: string) {
+  const id = ++req;
+  const found = await completeFolder(v).catch(() => []);
+  if (id === req) inside.value = found;
+}
+
+watch(typed, (v) => {
+  active.value = 0;
+  problem.value = "";
+  if (picking.value) loadFolders(v);
+});
 
 async function toggle(on = !picking.value) {
   picking.value = on;
-  typed.value = short(folder.value);
+  if (!on) return;
+  typed.value = "";
+  active.value = 0;
+  problem.value = "";
+  loadFolders("");
   await nextTick();
-  path.value?.select();
+  path.value?.focus();
 }
 function pick(f: string) {
-  if (f.trim()) folder.value = f.trim();
+  folder.value = f;
   picking.value = false;
 }
-async function submit(text: string) {
-  if (picking.value) pick(typed.value);
+/** Goes on inside a folder. */
+function step(f: string) {
+  typed.value = `${shown(f).replace(/\/+$/, "")}/`;
+  path.value?.focus();
+}
+function onKey(e: KeyboardEvent) {
+  const n = rows.value.length;
+  if ((e.key === "ArrowDown" || e.key === "ArrowUp") && n) {
+    active.value = (active.value + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+    nextTick(() => document.getElementById(`folder-${active.value}`)?.scrollIntoView({ block: "nearest" }));
+  } else if (e.key === "Tab" && !e.shiftKey && n) {
+    const at = rows.value[active.value];
+    const next = at.note === "Use this path" ? rows.value.find((r) => !r.note) : undefined;
+    step((next ?? at).path);
+  } else if (e.key === "Enter") {
+    if (n) pick(rows.value[active.value].path);
+    else problem.value = "Start the path with / or ~";
+  } else return;
+  e.preventDefault();
+}
+async function submit(text: string, then: Choice[]) {
+  if (picking.value && /^[~/]/.test(typed.value.trim())) pick(rows.value[active.value].path);
   if (!folder.value) {
     toggle(true);
     throw "Choose the folder to work in.";
   }
-  const id = await create(folder.value, model.value, text);
+  if (!model.value) throw "No CLI is ready. Check Providers in Settings.";
+  const id = await create(folder.value, model.value, text, then);
   open(id);
 }
 </script>
 
 <template>
-  <section class="flex min-w-0 flex-1 flex-col">
-    <div class="h-11 shrink-0" data-tauri-drag-region />
-    <div class="scroll flex flex-1 flex-col items-center px-6 pb-6">
-      <div class="shrink basis-[30%]" />
-      <Composer draft="new" large placeholder="What should the agent do?" :submit="submit" class="max-w-160">
+  <section class="relative flex min-w-0 flex-1 flex-col">
+    <div class="absolute inset-x-0 top-0 h-11" data-tauri-drag-region />
+    <div class="scroll flex min-h-0 flex-1 flex-col items-center p-6">
+      <div class="shrink basis-[34%]" />
+      <Composer draft="new" large placeholder="What should the agent do?" :own="model" :submit="submit" class="max-w-160 shrink-0">
         <ModelPicker v-model="model" />
         <Button type="button" variant="ghost" size="sm" class="min-w-0 shrink" :aria-expanded="picking" aria-label="Folder" @click="toggle()">
-          <Folder class="size-3.5" /><span class="truncate">{{ folder ? short(folder) : "Choose a folder" }}</span><ChevronDown class="size-3" />
+          <Folder class="size-3.5" /><span class="truncate">{{ folder ? short(folder) : "Choose folder" }}</span><ChevronDown class="size-3" />
         </Button>
         <template #panel>
           <div v-if="picking" class="border-t p-1" @keydown.esc="picking = false">
@@ -50,23 +108,46 @@ async function submit(text: string) {
               ref="path"
               v-model="typed"
               aria-label="Folder path"
-              placeholder="Type or paste a path, such as ~/code/site"
+              role="combobox"
+              aria-autocomplete="list"
+              aria-controls="folders"
+              :aria-expanded="!!rows.length"
+              :aria-activedescendant="rows.length ? `folder-${active}` : undefined"
+              placeholder="Type or paste a path"
               spellcheck="false"
               autocapitalize="off"
               autocorrect="off"
-              class="h-8 w-full rounded-md border border-input px-3 font-mono text-xs placeholder:text-faint focus:border-faint"
-              @keydown.enter.prevent="pick(typed)"
+              class="h-8 w-full rounded-md px-3 font-mono text-[12.5px] inset-ring inset-ring-input placeholder:text-faint focus:inset-ring-faint"
+              @keydown="onKey"
             />
-            <h3 v-if="recent.length" class="px-3 pt-2 pb-1 text-[11px] font-normal text-faint">Recent</h3>
-            <button
-              v-for="f in recent"
-              :key="f"
-              type="button"
-              class="flex h-7 w-full items-center rounded-md px-3 text-left font-mono text-xs hover:bg-accent"
-              @click="pick(f)"
-            >
-              <span class="truncate">{{ short(f) }}</span>
-            </button>
+            <p v-if="problem" role="alert" class="px-3 py-1 text-xs text-destructive">{{ problem }}</p>
+            <div id="folders" role="listbox" aria-label="Folders" class="scroll mt-1 max-h-56">
+              <div
+                v-for="(r, i) in rows"
+                :id="`folder-${i}`"
+                :key="r.path"
+                role="option"
+                :aria-selected="i === active"
+                class="flex h-7 cursor-pointer items-center gap-2 rounded-md px-3 aria-selected:bg-active"
+                @mousemove="active = i"
+                @mousedown.prevent="pick(r.path)"
+              >
+                <Folder class="size-3.5 shrink-0" />
+                <span class="min-w-0 flex-1 truncate font-mono text-xs">{{ shown(r.path) }}</span>
+                <small v-if="r.note" class="shrink-0 text-xs text-muted-foreground">{{ r.note }}</small>
+                <button
+                  v-else
+                  type="button"
+                  tabindex="-1"
+                  aria-label="Open folder"
+                  title="Browse inside (Tab)"
+                  class="-mr-1.5 grid size-5 shrink-0 place-items-center rounded text-faint hover:bg-accent hover:text-foreground"
+                  @mousedown.stop.prevent="step(r.path)"
+                >
+                  <ChevronRight class="size-3" />
+                </button>
+              </div>
+            </div>
           </div>
         </template>
       </Composer>

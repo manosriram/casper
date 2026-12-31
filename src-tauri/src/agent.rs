@@ -1,0 +1,304 @@
+//! The CLIs casper runs, and what every adapter has in common.
+
+use crate::{acp::Acp, claude};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use similar::{ChangeTag, TextDiff};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+/// What an agent did, in the terms the UI knows.
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    Session(String),
+    /// A new block of text starts.
+    TextStart,
+    Text(String),
+    TextEnd,
+    /// A tool call, or a fuller version of one that already started.
+    Tool { id: String, name: String, input: Value },
+    ToolFinished { id: String, output: String, patch: Value, failed: bool },
+    /// The CLI waits until this request is answered.
+    Permission { request: String, tool_id: String, name: String, input: Value, patch: Value, why: String },
+    PermissionGone { request: String },
+    TurnEnded { error: Option<String> },
+    /// The session couldn't be set up, so this process is of no use.
+    Broken { error: String },
+}
+
+/// Speaks one CLI's protocol. It does no I/O itself: every call returns the messages to send.
+pub trait Agent: Send {
+    fn begin(&mut self) -> Vec<Value>;
+    fn prompt(&mut self, text: &str) -> Vec<Value>;
+    fn interrupt(&mut self) -> Vec<Value>;
+    fn answer(&mut self, request: &str, allow: bool, input: &Value) -> Vec<Value>;
+    fn receive(&mut self, message: &Value) -> (Vec<Event>, Vec<Value>);
+}
+
+/// Part of the error when the saved session is gone, so resuming can never work.
+pub const SESSION_LOST: &str = "No conversation found";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Claude,
+    OpenCode,
+    Antigravity,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    /// A short name the CLI has for it, such as `opus`.
+    pub alias: Option<String>,
+}
+
+/// What's known about a CLI on this machine.
+#[derive(Clone, Serialize)]
+pub struct Info {
+    pub id: Provider,
+    pub name: &'static str,
+    pub path: Option<PathBuf>,
+    pub version: Option<String>,
+    pub models: Vec<Model>,
+    /// Why it can't be used, and what to do about it.
+    pub problem: Option<String>,
+}
+
+/// OpenCode runs everything without asking unless told otherwise. Reading and searching inside the folder stay free.
+const OPENCODE_CONFIG: &str = r#"{"permission":{"*":"ask","read":{"*":"allow","*.env":"ask","*.env.*":"ask"},"glob":"allow","grep":"allow","list":"allow","todowrite":"allow","skill":"allow","task":"allow"}}"#;
+
+/// Antigravity's data folder for casper, inside `~/.gemini`. Its own folder would do, but over ACP it edits files in the
+/// workspace without asking, and the only thing that changes that is a rule in this folder's `settings.json`.
+const ANTIGRAVITY_DATA: &str = "casper";
+
+fn antigravity_asks() -> Result<(), String> {
+    let dir = std::env::home_dir().ok_or("There's no home folder.")?.join(".gemini").join(ANTIGRAVITY_DATA);
+    let file = dir.join("settings.json");
+    let mut settings: Value =
+        std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or(json!({}));
+    let permissions = json!({ "ask": ["write_file(*)"] });
+    if settings["permissions"] == permissions {
+        return Ok(());
+    }
+    settings["permissions"] = permissions;
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(&file, settings.to_string()))
+        .map_err(|e| format!("Couldn't make Antigravity ask before edits: {e}"))
+}
+
+impl Provider {
+    pub const ALL: [Self; 3] = [Self::Claude, Self::OpenCode, Self::Antigravity];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.id() == id)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::OpenCode => "OpenCode",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    fn bin(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::OpenCode => "opencode",
+            Self::Antigravity => "agy",
+        }
+    }
+
+    /// Where the CLI is: `path` first, then the usual install folders.
+    pub fn find(self, path: &str) -> Option<PathBuf> {
+        let home = std::env::home_dir().unwrap_or_default();
+        std::env::split_paths(path)
+            .chain([home.join(".local/bin"), home.join(format!(".{}/bin", self.bin()))])
+            .chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()])
+            .map(|d| d.join(self.bin()))
+            .find(|p| p.is_file())
+    }
+
+    /// The CLI, ready to be given its arguments.
+    pub fn command(self, path: &str) -> Result<Command, String> {
+        let bin = self.find(path).ok_or_else(|| format!("{} isn't installed on this Mac.", self.name()))?;
+        let mut cmd = Command::new(bin);
+        cmd.env("PATH", path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(claude::is_session_var) {
+                cmd.env_remove(name);
+            }
+        }
+        match self {
+            Self::Claude => {}
+            Self::OpenCode => drop(cmd.env("OPENCODE_CONFIG_CONTENT", OPENCODE_CONFIG)),
+            Self::Antigravity => antigravity_asks()?,
+        }
+        own_session(&mut cmd);
+        Ok(cmd)
+    }
+
+    /// The arguments that start a conversation, and the adapter that holds it.
+    pub fn agent(self, folder: &str, model: &str, session: Option<&str>) -> (Vec<String>, Box<dyn Agent>) {
+        match self {
+            Self::Claude => (claude::args(model, session), Box::new(claude::Claude)),
+            Self::OpenCode => (vec!["acp".into()], Box::new(Acp::new(self, folder, model, session))),
+            Self::Antigravity => {
+                let args = ["acp", "--app-data-dir", ANTIGRAVITY_DATA].map(String::from).into();
+                (args, Box::new(Acp::new(self, folder, model, session)))
+            }
+        }
+    }
+
+    /// Asks the CLI for its version and models. Takes a few seconds.
+    pub async fn probe(self, path: &str) -> Info {
+        let mut info =
+            Info { id: self, name: self.name(), path: self.find(path), version: None, models: vec![], problem: None };
+        if info.path.is_none() {
+            info.problem = Some("Not installed".into());
+            return info;
+        }
+        let version = self.output(path, &["--version"]);
+        let (version, models) = tokio::join!(version, self.models(path));
+        info.version = version.ok().and_then(|v| {
+            v.split_whitespace().map(|w| w.trim_start_matches('v')).find(|w| w.starts_with(|c: char| c.is_ascii_digit())).map(String::from)
+        });
+        match models {
+            Ok(m) if m.is_empty() => info.problem = Some(self.sign_in()),
+            Ok(m) => info.models = m,
+            Err(e) => info.problem = Some(e),
+        }
+        info
+    }
+
+    pub fn sign_in(self) -> String {
+        let how = match self {
+            Self::Claude => "claude auth login",
+            Self::OpenCode => "opencode auth login",
+            Self::Antigravity => "agy login",
+        };
+        format!("Not signed in. Run {how} in a terminal.")
+    }
+
+    async fn models(self, path: &str) -> Result<Vec<Model>, String> {
+        match self {
+            Self::Claude => {
+                let (auth, models) = tokio::join!(self.output(path, &["auth", "status"]), self.claude_models(path));
+                if auth.is_ok_and(|a| serde_json::from_str::<Value>(&a).is_ok_and(|a| a["loggedIn"] == false)) {
+                    return Err(self.sign_in());
+                }
+                models
+            }
+            // One id per line, such as `opencode-go/glm-5.4`. `--standalone` keeps it from starting a background service.
+            Self::OpenCode => Ok(self
+                .output(path, &["models", "--standalone"])
+                .await?
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.contains('/') && !l.contains(char::is_whitespace))
+                .map(|id| Model { id: id.into(), name: id.rsplit('/').next().unwrap_or(id).into(), alias: None })
+                .collect()),
+            // `id<tab>name` per line.
+            Self::Antigravity => Ok(self
+                .output(path, &["models"])
+                .await?
+                .lines()
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(id, name)| Model { id: id.trim().into(), name: name.trim().into(), alias: None })
+                .collect()),
+        }
+    }
+
+    async fn claude_models(self, path: &str) -> Result<Vec<Model>, String> {
+        let mut cmd = self.command(path)?;
+        cmd.args(claude::probe_args()).stderr(Stdio::null()).kill_on_drop(true);
+        let ask = async {
+            let mut child = cmd.spawn().ok()?;
+            let mut stdin = child.stdin.take()?;
+            stdin.write_all(format!("{}\n", claude::initialize()).as_bytes()).await.ok()?;
+            let mut lines = BufReader::new(child.stdout.take()?).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(models) = serde_json::from_str(&line).ok().as_ref().and_then(claude::models) {
+                    return Some(models);
+                }
+            }
+            None
+        };
+        let found = tokio::time::timeout(Duration::from_secs(20), ask).await;
+        found.ok().flatten().ok_or_else(|| "Claude Code didn't answer.".into())
+    }
+
+    async fn output(self, path: &str, args: &[&str]) -> Result<String, String> {
+        let mut cmd = self.command(path)?;
+        cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+        let out = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await;
+        let out = out.map_err(|_| format!("{} didn't answer.", self.name()))?.map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        let said = String::from_utf8_lossy(&out.stderr);
+        Err(said.trim().lines().last().filter(|l| !l.is_empty()).unwrap_or("It stopped with an error.").into())
+    }
+}
+
+/// Puts the child in its own session, so its whole process group can be signalled and it never touches our terminal.
+pub fn own_session(cmd: &mut Command) {
+    // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+}
+
+/// The changed lines between two texts, as `[{ oldStart, newStart, lines }]`.
+pub fn hunks(old: &str, new: &str) -> Vec<Value> {
+    let diff = TextDiff::configure().timeout(Duration::from_millis(300)).diff_lines(old, new);
+    diff.grouped_ops(3)
+        .iter()
+        .map(|group| {
+            let lines: Vec<String> = group
+                .iter()
+                .flat_map(|op| diff.iter_changes(op))
+                .map(|c| {
+                    let sign = match c.tag() {
+                        ChangeTag::Delete => '-',
+                        ChangeTag::Insert => '+',
+                        ChangeTag::Equal => ' ',
+                    };
+                    format!("{sign}{}", c.value().trim_end_matches(['\n', '\r']))
+                })
+                .collect();
+            let (old, new) = group.first().map_or((0, 0), |op| (op.old_range().start, op.new_range().start));
+            json!({ "oldStart": old + 1, "newStart": new + 1, "lines": lines })
+        })
+        .collect()
+}
+
+const MAX_OUTPUT: usize = 20_000;
+
+/// Keeps a tool's output to a size worth storing and showing.
+pub fn clip(s: &str) -> String {
+    match s.char_indices().nth(MAX_OUTPUT) {
+        Some((i, _)) => format!("{}\n… (cut, {} more bytes)", &s[..i], s.len() - i),
+        None => s.into(),
+    }
+}
+
+pub fn text(v: &Value) -> String {
+    v.as_str().unwrap_or_default().into()
+}

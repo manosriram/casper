@@ -31,5 +31,5 @@ const html = computed(() => md.render(props.text, { plain: props.streaming }));
 </script>
 
 <template>
-  <div class="md" v-html="html" />
+  <div class="md" :class="{ caret: streaming }" v-html="html" />
 </template>
