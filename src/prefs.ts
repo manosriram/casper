@@ -8,6 +8,10 @@ const defaults = {
   density: "compact" as "compact" | "comfortable",
   /** Whether the left sidebar is visible. */
   sidebar: true,
+  /** Open Live Preview automatically when an agent starts a dev server. */
+  autoPreview: true,
+  /** Width of the Live Preview split pane in pixels. */
+  previewWidth: 432,
   /** The model new threads start with, or `null` for the last one used. */
   start: null as { provider: Provider; model: string } | null,
   /** The machine new threads start on, or `null` for this machine. */

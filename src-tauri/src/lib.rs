@@ -3,12 +3,14 @@ pub mod agent;
 mod claude;
 pub mod machines;
 pub mod mcp;
+pub mod preview;
 pub mod store;
 pub mod threads;
 
 use agent::{Info, Provider};
 use machines::MachineStatus;
 use mcp::IntegrationInfo;
+use preview::{PreviewCapabilities, PreviewTarget};
 use store::Machine;
 use std::sync::Arc;
 use std::time::Duration;
@@ -161,6 +163,21 @@ async fn test_integration(app: App<'_>, id: String) -> Result<String, String> {
     app.test_integration(&id).await
 }
 
+#[tauri::command]
+async fn open_preview(app: App<'_>, machine_id: Option<i64>, port: u16, path: Option<String>) -> Result<PreviewTarget, String> {
+    app.open_preview(machine_id, port, path.as_deref().unwrap_or("")).await
+}
+
+#[tauri::command]
+async fn detect_ports(app: App<'_>, machine_id: Option<i64>) -> Result<Vec<u16>, String> {
+    Ok(app.detect_ports(machine_id).await)
+}
+
+#[tauri::command]
+async fn preview_capabilities(app: App<'_>) -> Result<PreviewCapabilities, String> {
+    Ok(app.preview_capabilities().await)
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -208,7 +225,10 @@ pub fn run() {
             install_cli,
             list_integrations,
             save_integration,
-            test_integration
+            test_integration,
+            open_preview,
+            detect_ports,
+            preview_capabilities
         ])
         .build(tauri::generate_context!())
         .expect("casper couldn't start")

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useEventListener, useResizeObserver } from "@vueuse/core";
-import { ArrowLeft, PanelLeftOpen } from "@lucide/vue";
+import { ArrowLeft, Columns2, PanelLeftOpen } from "@lucide/vue";
 import { computed, ref, useTemplateRef, watch } from "vue";
 import { answer, handOver, items, machineById, open, send, setModel, settings, short, stop, threads, type Choice, type Thread } from "@/backend";
 import { prefs } from "@/prefs";
@@ -8,6 +8,7 @@ import { pieces } from "@/mentions";
 import Composer from "./Composer.vue";
 import Dot from "./Dot.vue";
 import HandoffCard from "./HandoffCard.vue";
+import LivePreview from "./LivePreview.vue";
 import MachineIcon from "./MachineIcon.vue";
 import Markdown from "./Markdown.vue";
 import ModelPicker from "./ModelPicker.vue";
@@ -52,9 +53,46 @@ const submit = (text: string, to: Choice[], starts: boolean) => {
   follow = true;
   return starts ? send(props.thread.id, text, to) : handOver(props.thread.id, to, text);
 };
+
+// ---- Live Preview ----
+const previewOpen = ref(false);
+const DEV_URL = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{4,5})(\/[^\s"'`)\]]*)?/i;
+const detectedPreview = computed<{ port: number; path: string } | null>(() => {
+  for (let idx = items.value.length - 1; idx >= 0; idx--) {
+    const it = items.value[idx];
+    const hay =
+      it.kind === "text"
+        ? it.body.text
+        : it.kind === "tool"
+          ? (it.body.output ?? "")
+          : "";
+    const m = hay.match(DEV_URL);
+    if (m) return { port: Number(m[1]), path: m[2] ?? "" };
+  }
+  return null;
+});
+watch(detectedPreview, (d, prev) => {
+  if (d && !prev && prefs.autoPreview) previewOpen.value = true;
+});
+
+function startResize(e: PointerEvent) {
+  const startX = e.clientX;
+  const startW = prefs.previewWidth;
+  const onMove = (ev: PointerEvent) => {
+    const maxW = Math.round(window.innerWidth * 0.65);
+    prefs.previewWidth = Math.max(300, Math.min(maxW, startW + (startX - ev.clientX)));
+  };
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+  };
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+}
 </script>
 
 <template>
+  <div class="flex min-w-0 flex-1">
   <section class="flex min-w-0 flex-1 flex-col">
     <header class="flex h-11 shrink-0 items-center gap-2 border-b pr-2" :class="prefs.sidebar ? 'pl-6' : 'pl-20'" data-tauri-drag-region>
       <button
@@ -79,6 +117,18 @@ const submit = (text: string, to: Choice[], starts: boolean) => {
         @{{ host.name }}
       </button>
       <span class="pointer-events-none shrink-0 truncate px-2 text-xs text-muted-foreground">{{ short(thread.folder) }}</span>
+      <span class="flex-1" />
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        class="shrink-0"
+        :class="previewOpen ? 'bg-active text-foreground' : 'text-muted-foreground'"
+        :aria-pressed="previewOpen"
+        @click="previewOpen = !previewOpen"
+      >
+        <Columns2 class="size-3.5" />Live Preview
+      </Button>
     </header>
 
     <div ref="view" class="scroll flex-1 px-6 pt-4 pb-2" @scroll.passive="scrolled">
@@ -140,4 +190,23 @@ const submit = (text: string, to: Choice[], starts: boolean) => {
       </Composer>
     </div>
   </section>
+  <template v-if="previewOpen">
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize preview"
+      class="group -mx-1 z-10 flex w-2.5 shrink-0 cursor-col-resize justify-center select-none"
+      @pointerdown="startResize"
+    >
+      <span class="h-full w-px bg-border transition-all group-hover:w-[3px] group-hover:bg-live" />
+    </div>
+    <LivePreview
+      :machine-id="thread.machine_id"
+      :detected="detectedPreview"
+      :style="{ width: `${prefs.previewWidth}px` }"
+      class="shrink-0"
+      @close="previewOpen = false"
+    />
+  </template>
+  </div>
 </template>

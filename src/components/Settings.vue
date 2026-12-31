@@ -16,6 +16,7 @@ import {
   loadIntegrations,
   localMachine,
   machines,
+  previewCapabilities,
   providers,
   saveIntegration,
   settings,
@@ -25,6 +26,7 @@ import {
   type MachineIconName,
   type MachineStatus,
   type Pick,
+  type PreviewCapabilities,
   type Provider,
 } from "@/backend";
 import { startWith } from "@/start";
@@ -205,12 +207,16 @@ function syncIntegrations() {
   }
 }
 
+const previewCaps = ref<PreviewCapabilities>({ web: true, android: false, desktop: false });
+
 watch(
   settings,
   async (tab) => {
     if (tab === "integrations") {
       await loadIntegrations().catch((e) => (problem.value = String(e)));
       syncIntegrations();
+    } else if (tab === "general") {
+      previewCaps.value = await previewCapabilities().catch(() => previewCaps.value);
     }
   },
   { immediate: true },
@@ -301,6 +307,25 @@ async function doTestIntegration(id: string) {
             </div>
             <Button v-if="prefs.start" variant="ghost" @click="prefs.start = null">Use the last one</Button>
             <span class="min-w-0 rounded-md inset-ring inset-ring-input [&>button]:text-foreground"><ModelPicker v-model="start" :machine-id="defaultMachine" /></span>
+          </div>
+          <h2 class="mt-8 mb-3 text-sm">Live Preview</h2>
+          <div :class="row">
+            <h3 class="flex-1">Open when a dev server starts</h3>
+            <input v-model="prefs.autoPreview" type="checkbox" class="switch" aria-label="Open preview when a dev server starts" />
+          </div>
+          <div :class="row">
+            <div class="flex-1"><h3>Web apps</h3><p class="text-xs text-muted-foreground">Localhost and SSH port forward over Tailscale</p></div>
+            <span class="inline-flex items-center gap-1.5 text-xs text-muted-foreground"><span class="size-[7px] rounded-full bg-ok" />Ready</span>
+          </div>
+          <div :class="row">
+            <div class="flex-1"><h3>Android apps</h3><p class="text-xs text-muted-foreground">scrcpy</p></div>
+            <span v-if="previewCaps.android" class="inline-flex items-center gap-1.5 text-xs text-muted-foreground"><span class="size-[7px] rounded-full bg-ok" />Ready</span>
+            <span v-else class="text-xs text-faint">Install scrcpy + adb</span>
+          </div>
+          <div :class="row">
+            <div class="flex-1"><h3>Desktop apps</h3><p class="text-xs text-muted-foreground">noVNC / websockify</p></div>
+            <span v-if="previewCaps.desktop" class="inline-flex items-center gap-1.5 text-xs text-muted-foreground"><span class="size-[7px] rounded-full bg-ok" />Ready</span>
+            <span v-else class="text-xs text-faint">Install websockify</span>
           </div>
         </template>
 

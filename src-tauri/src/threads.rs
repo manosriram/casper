@@ -3,6 +3,7 @@
 use crate::agent::{Agent, Event, Info, Provider, SESSION_LOST, own_session};
 use crate::machines::{self, MachineStatus};
 use crate::mcp::{self, IntegrationConfig, IntegrationInfo, McpServer};
+use crate::preview::{self, PreviewCapabilities, PreviewTarget, Previews};
 use crate::store::{Item, Machine, Store, Thread};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -105,6 +106,7 @@ pub struct Manager {
     on_status: OnStatus,
     path: OnceCell<String>,
     mcp: OnceCell<McpServer>,
+    previews: Previews,
 }
 
 fn err(e: impl ToString) -> String {
@@ -268,7 +270,43 @@ impl Manager {
     /// `path` is where to look for the CLIs. Without it, that's the login shell's `PATH`.
     pub fn new(store: Store, path: Option<String>, on_status: OnStatus) -> Arc<Self> {
         let state = State { store, live: HashMap::new(), open: None, generation: 0, next: HashMap::new(), ready: vec![] };
-        Arc::new(Self { state: Mutex::new(state), on_status, path: OnceCell::new_with(path), mcp: OnceCell::new() })
+        Arc::new(Self {
+            state: Mutex::new(state),
+            on_status,
+            path: OnceCell::new_with(path),
+            mcp: OnceCell::new(),
+            previews: Previews::new(),
+        })
+    }
+
+    pub async fn open_preview(&self, machine_id: Option<i64>, port: u16, sub_path: &str) -> Res<PreviewTarget> {
+        let path = self.path().await;
+        let machine = {
+            let s = self.lock();
+            let mid = match machine_id {
+                Some(id) => id,
+                None => s.store.local_machine_id().map_err(err)?,
+            };
+            s.store.machine(mid).map_err(err)?.ok_or_else(|| "This machine no longer exists.".to_string())?
+        };
+        self.previews.open_web(&machine, path, port, sub_path).await
+    }
+
+    pub async fn detect_ports(&self, machine_id: Option<i64>) -> Vec<u16> {
+        let path = self.path().await;
+        let machine = {
+            let s = self.lock();
+            let mid = machine_id.or_else(|| s.store.local_machine_id().ok());
+            mid.and_then(|id| s.store.machine(id).ok().flatten())
+        };
+        match machine {
+            Some(m) => preview::detect_ports(&m, path).await,
+            None => vec![],
+        }
+    }
+
+    pub async fn preview_capabilities(&self) -> PreviewCapabilities {
+        preview::capabilities(self.path().await)
     }
 
     pub async fn start_mcp(&self) -> Res<McpServer> {
@@ -792,6 +830,7 @@ impl Manager {
 
     /// Ends every process, keeping what the turns had produced so far.
     pub fn shutdown(&self) {
+        self.previews.close_all();
         let path = self.path.get().cloned().unwrap_or_default();
         let remotes = {
             let mut s = self.lock();

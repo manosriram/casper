@@ -34,6 +34,17 @@ export type IntegrationInfo = {
   user: string;
   has_secret: boolean;
 };
+export type PreviewTarget = {
+  url: string;
+  display: string;
+  port: number;
+  forwarded: boolean;
+};
+export type PreviewCapabilities = {
+  web: boolean;
+  android: boolean;
+  desktop: boolean;
+};
 export type Thread = {
   id: number;
   title: string;
@@ -120,6 +131,12 @@ export async function saveIntegration(input: {
   return updated;
 }
 export const testIntegration = (id: string) => invoke<string>("test_integration", { id });
+
+export const openPreview = (machineId: number | null | undefined, port: number, path = "") =>
+  invoke<PreviewTarget>("open_preview", { machineId: machineId ?? null, port, path });
+export const detectPorts = (machineId?: number | null) =>
+  invoke<number[]>("detect_ports", { machineId: machineId ?? null });
+export const previewCapabilities = () => invoke<PreviewCapabilities>("preview_capabilities");
 
 export const machines = ref<MachineStatus[]>(stored("machines", []));
 export const checkingMachines = ref(false);
