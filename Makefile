@@ -1,20 +1,35 @@
-.PHONY: dev build test check install
+.PHONY: help app drive dev build test test-real check install
 
-dev: node_modules ## Run the app with live reload
+# The GPUI app and the Tauri app share a database: never run both at once.
+
+dev: node_modules ## Run the Tauri app with live reload
 	pnpm tauri dev
 
-build: node_modules ## Build casper.app
+app: ## Run the GPUI app
+	cargo run -p casper-app
+
+drive: ## Run the GPUI app in the background, taking the kit driver's commands on stdin
+	GPUI_KIT_DRIVER=stdin cargo run -p casper-app --features gpui-kit/driver
+
+build: node_modules ## Build casper.app (Tauri)
 	pnpm tauri build --bundles app
 
+# Inside Claude Code, CLAUDECODE would make the CLIs think they're nested.
 test: ## Run the tests against the fake CLIs
-	cargo test -p casper-core -p casper-app
+	env -u CLAUDECODE cargo test -p casper-core -p casper-app
+
+test-real: ## Run the tests that need the real CLIs, on your own accounts
+	env -u CLAUDECODE cargo test -p casper-core -- --ignored
 
 check: node_modules ## Type-check the UI and lint the backend
 	pnpm vue-tsc --noEmit
 	cargo clippy --workspace --all-targets -- -D warnings
 
-install: build ## Copy casper.app to /Applications
+install: build ## Copy casper.app (Tauri) to /Applications
 	ditto target/release/bundle/macos/casper.app /Applications/casper.app
+
+help: ## List these commands
+	@awk -F ':.*## ' '/^[a-z-]+:.*## / { printf "%-10s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
 node_modules: package.json pnpm-lock.yaml
 	pnpm install
