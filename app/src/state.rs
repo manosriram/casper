@@ -5,7 +5,8 @@ use crate::mentions::Choice;
 use crate::prefs::Prefs;
 use casper_core::agent::Provider;
 use casper_core::machines::MachineStatus;
-use casper_core::store::{Item, Store};
+use casper_core::mcp::IntegrationInfo;
+use casper_core::store::{Item, Machine, Store};
 use casper_core::threads::{Manager, Status, Summary, Target, Update};
 use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Task};
 use serde_json::Value;
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Development gets its own database, so it can't disturb the installed app's threads.
 pub const DB: &str = if cfg!(debug_assertions) { "casper-dev.db" } else { "casper.db" };
@@ -78,8 +79,12 @@ pub struct State {
     pub drafts: HashMap<Option<i64>, String>,
     /// The model chosen for the next new thread, if any.
     pub model: Option<(Provider, String)>,
+    /// The machine chosen for it.
+    pub machine: Option<i64>,
     /// The folder chosen for it.
     pub folder: Option<String>,
+    /// How many times the machines are being asked how they are.
+    pub checking: usize,
 }
 
 impl EventEmitter<Change> for State {}
@@ -127,13 +132,15 @@ impl State {
                 items: vec![],
                 drafts: HashMap::new(),
                 model: None,
+                machine: None,
                 folder: None,
+                checking: 0,
             }
         }))
     }
 
     /// Starts the MCP server, ends idle agents from time to time, and asks the machines how they are.
-    pub fn start(&self, cx: &mut Context<Self>) {
+    pub fn start(&mut self, cx: &mut Context<Self>) {
         let core = self.core.clone();
         tokio().spawn(async move {
             report(core.start_mcp().await);
@@ -142,12 +149,112 @@ impl State {
                 core.reap(IDLE);
             }
         });
-        let machines = self.call(|core| async move { core.probe_machines().await });
-        cx.spawn(async move |this, cx| match machines.await {
-            Ok(list) => drop(this.update(cx, |this, cx| this.set(|p| p.machines = list, cx))),
-            Err(e) => report::<()>(Err(e)),
+        let checked = self.check(None, cx);
+        cx.spawn(async move |_, _| report(checked.await)).detach();
+    }
+
+    /// Runs `f`, which can change the machines and returns how some of them are, and brings the list up to date.
+    fn machines<F>(
+        &self,
+        f: impl FnOnce(Arc<Manager>) -> F + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>>
+    where
+        F: Future<Output = Result<Vec<MachineStatus>, String>> + Send + 'static,
+    {
+        let done = self.call(move |core| async move {
+            let new = f(core.clone()).await?;
+            Ok((core.machines()?, new))
+        });
+        cx.spawn(async move |this, cx| {
+            // Machines can come and go while others are asked, which takes seconds. So the database says which
+            // there are.
+            let (all, new) = done.await?;
+            let change = |p: &mut Prefs| {
+                let known: Vec<_> = new.into_iter().chain(p.machines.drain(..)).collect();
+                let status = |m: Machine| match known.iter().find(|k| k.machine.id == m.id) {
+                    Some(known) => MachineStatus { machine: m, ..known.clone() },
+                    None => not_asked_yet(m),
+                };
+                p.machines = all.into_iter().map(status).collect();
+                p.default_machine = p.default_machine.filter(|id| p.machines.iter().any(|m| m.machine.id == *id));
+            };
+            this.update(cx, |this, cx| this.set(change, cx)).map_err(|e| e.to_string())
         })
-        .detach();
+    }
+
+    /// Asks a machine how it is and which CLIs it has, or all of them for `None`.
+    pub fn check(&mut self, id: Option<i64>, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.checking += 1;
+        cx.notify();
+        let ask = move |core: Arc<Manager>| async move {
+            match id {
+                Some(id) => core.probe_machine(id).await.map(|m| vec![m]),
+                None => core.probe_machines().await,
+            }
+        };
+        let checked = self.machines(ask, cx);
+        cx.spawn(async move |this, cx| {
+            let checked = checked.await;
+            let _ = this.update(cx, |this, cx| {
+                this.checking -= 1;
+                cx.notify();
+            });
+            checked
+        })
+    }
+
+    /// Adds a machine if `m` has no ID yet (0), or changes one. Then asks it how it is, without waiting for that.
+    pub fn save_machine(&self, m: Machine, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let (tell, saved) = oneshot::channel();
+        let save = move |core: Arc<Manager>| async move {
+            let m = match m.id {
+                0 => core.add_machine(&m.name, &m.host, &m.user, m.port, &m.icon)?,
+                id => core.update_machine(id, &m.name, &m.host, &m.user, m.port, &m.icon)?,
+            };
+            let _ = tell.send(m.id);
+            Ok(vec![])
+        };
+        let done = self.machines(save, cx);
+        cx.spawn(async move |this, cx| {
+            done.await?;
+            let id = saved.await.map_err(|e| e.to_string())?;
+            if let Ok(checked) = this.update(cx, |this, cx| this.check(Some(id), cx)) {
+                cx.spawn(async move |_| report(checked.await)).detach();
+            }
+            Ok(())
+        })
+    }
+
+    pub fn delete_machine(&self, id: i64, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.machines(move |core| async move { core.delete_machine(id).map(|()| vec![]) }, cx)
+    }
+
+    pub fn install(&self, id: i64, cli: Provider, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.machines(move |core| async move { core.install_cli(id, cli).await.map(|m| vec![m]) }, cx)
+    }
+
+    pub fn integrations(&self) -> impl Future<Output = Result<Vec<IntegrationInfo>, String>> + use<> {
+        self.call(|core| async move { core.integrations() })
+    }
+
+    /// `secret` goes to the Keychain and nowhere else. Without one, the one that's there stays.
+    pub fn save_integration(
+        &self,
+        i: IntegrationInfo,
+        secret: Option<String>,
+    ) -> impl Future<Output = Result<IntegrationInfo, String>> + use<> {
+        self.call(move |core| async move { core.save_integration(&i.id, i.enabled, &i.url, &i.user, secret).await })
+    }
+
+    pub fn test_integration(&self, id: String) -> impl Future<Output = Result<String, String>> + use<> {
+        self.call(move |core| async move { core.test_integration(&id).await })
+    }
+
+    /// Folders on a new thread's machine that `path` could go on to.
+    pub fn complete(&self, path: String) -> impl Future<Output = Result<Vec<String>, String>> + use<> {
+        let here = self.here();
+        self.call(move |core| async move { Ok(core.complete_folder_on(here, &path).await) })
     }
 
     /// Ends every agent. It returns once they've been told, as nothing runs after the quit handler.
@@ -205,11 +312,34 @@ impl State {
         self.prefs.machines.iter().find(|m| m.machine.is_local)
     }
 
-    /// Where a new thread works: the chosen folder, or the one used last on this machine.
+    /// The machine a new thread starts on: the default one, or this one.
+    pub fn default_machine(&self) -> Option<i64> {
+        self.prefs.default_machine.or_else(|| self.local().map(|m| m.machine.id))
+    }
+
+    /// The machine of the open thread, or the one a new thread would be on.
+    pub fn here(&self) -> Option<i64> {
+        if self.current.is_some() {
+            return self.thread().map(|t| t.thread.machine_id);
+        }
+        self.machine.filter(|id| self.machine(*id).is_some()).or_else(|| self.default_machine())
+    }
+
+    /// The folders used on a new thread's machine, last one first.
+    pub fn folders(&self) -> Vec<&String> {
+        let here = self.here();
+        let mut out = vec![];
+        for t in self.threads.iter().filter(|t| Some(t.thread.machine_id) == here) {
+            if !out.contains(&&t.thread.folder) {
+                out.push(&t.thread.folder);
+            }
+        }
+        out
+    }
+
+    /// Where a new thread works: the chosen folder, or the one used last on its machine.
     pub fn folder(&self) -> Option<&String> {
-        let here = self.local().map(|m| m.machine.id);
-        let last = || self.threads.iter().find(|t| Some(t.thread.machine_id) == here).map(|t| &t.thread.folder);
-        self.folder.as_ref().or_else(last)
+        self.folder.as_ref().or_else(|| self.folders().first().copied())
     }
 
     /// Opens a thread, or New Thread for `None`.
@@ -274,7 +404,7 @@ impl State {
         self.items.iter().filter(|i| i.kind == "permission" && i.open)
     }
 
-    /// Starts a thread on this machine. `then` are the models that take over afterwards, in order.
+    /// Starts a thread on the chosen machine. `then` are the models that take over afterwards, in order.
     pub fn create(
         &self,
         folder: String,
@@ -282,8 +412,8 @@ impl State {
         text: String,
         then: &[Choice],
     ) -> impl Future<Output = Result<Summary, String>> + use<> {
-        let then = targets(then);
-        self.call(move |core| async move { core.create(&folder, provider, &model, &text, then, None).await })
+        let (then, here) = (targets(then), self.here());
+        self.call(move |core| async move { core.create(&folder, provider, &model, &text, then, here).await })
     }
 
     /// Opens a thread that was just created, which the core may not have announced yet.
@@ -358,7 +488,7 @@ fn targets(to: &[Choice]) -> Vec<Target> {
     to.iter().map(target).collect()
 }
 
-fn not_asked_yet(machine: casper_core::store::Machine) -> MachineStatus {
+fn not_asked_yet(machine: Machine) -> MachineStatus {
     MachineStatus {
         online: machine.is_local,
         machine,

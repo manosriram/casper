@@ -267,7 +267,7 @@ impl Transcript {
     pub fn handoff(&self, id: i64, s: &State, cx: &Context<Self>) -> Option<AnyElement> {
         let to = s.threads.iter().find(|t| t.thread.id == id)?;
         let t = cx.theme();
-        let model = SharedString::from(name_of(&s.prefs.machines, to.thread.provider, &to.thread.model));
+        let model = SharedString::from(name_of(&s.prefs, to.thread.provider, &to.thread.model));
         let title = SharedString::from(&to.thread.title);
         let label = match to.status {
             Status::Permission => "Needs permission",

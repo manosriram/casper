@@ -1,5 +1,6 @@
 //! The window on the real core, with the core's fake CLIs. Run inside Claude Code, these need `env -u CLAUDECODE`.
-use crate::state::{DB, State, base, short, tokio};
+use crate::prefs::{Density, Theme};
+use crate::state::{DB, Page, State, base, short, tokio};
 use crate::{menus, shortcuts, ui::Shell};
 use casper_core::agent::Provider;
 use casper_core::store::Item;
@@ -386,14 +387,16 @@ fn the_first_thread_starts_from_an_empty_window(cx: &mut TestAppContext) {
     c.models();
     c.press("enter");
     assert!(c.label("error").starts_with("Choose the folder"));
+    c.click("browse");
     c.cx.simulate_path_prompt_response(|_| None);
     c.cx.run_until_parked();
-    assert_eq!((c.draft(), c.order().len()), ("hello".into(), 0), "cancelling the dialog changes nothing");
-    c.click("folder");
+    assert!(c.sees("folder-picker"), "cancelling the dialog changes nothing");
     let dir = c.dir.clone();
+    c.click("browse");
     c.cx.simulate_path_prompt_response(|_| Some(vec![dir]));
     c.cx.run_until_parked();
-    assert!(!c.sees("error"));
+    assert!(!c.sees("error") && !c.sees("folder-picker"));
+    assert_eq!((c.draft(), c.order().len()), ("hello".into(), 0));
 
     // A model named here takes over afterwards.
     c.write(" @two");
@@ -410,6 +413,115 @@ fn the_first_thread_starts_from_an_empty_window(cx: &mut TestAppContext) {
     c.state.update(c.cx, |s, _| s.folder = None);
     c.press("enter");
     c.until("a second one", |s| s.items.iter().any(|i| i.body["text"] == "You said again"));
+}
+
+#[gpui_kit::test]
+fn a_machine_is_added_and_gets_a_thread(cx: &mut TestAppContext) {
+    let mut c = launch(folder(), cx);
+    c.models();
+    c.state.update(c.cx, |s, cx| s.show_settings(Some(Page::Machines), cx));
+    let add = |c: &mut Casper, name: &str, host: &str| {
+        c.click("add-machine");
+        c.write(name); // the keyboard is in the first field
+        c.click("host");
+        c.write(host);
+    };
+    add(&mut c, "homelab", "100.1.2.3");
+    c.click("port");
+    c.write("99999");
+    c.press("enter");
+    assert!(c.label("form-error").starts_with("Port must be"));
+    c.press("backspace");
+    c.click("save-machine");
+    let find = |s: &State, name: &str| s.prefs.machines.iter().find(|m| m.machine.name == name).cloned();
+    c.until("online", |s| find(s, "homelab").is_some_and(|m| m.online && m.providers.len() == 3));
+    assert!(!c.sees("form-error") && !c.sees("save-machine"), "the dialog is gone");
+    let added = c.state.read_with(c.cx, |s, _| find(s, "homelab")).unwrap().machine;
+    assert_eq!((added.host.as_str(), added.port), ("100.1.2.3", Some(9999)));
+
+    add(&mut c, "homelab", "100.1.2.4");
+    c.press("enter");
+    for _ in 0..200 {
+        if c.sees("form-error") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(c.label("form-error").contains("already exists"));
+    c.press("escape");
+    add(&mut c, "asleep", "offline.example");
+    c.press("enter");
+    c.until("why it's offline", |s| find(s, "asleep").is_some_and(|m| !m.online && m.error.is_some()));
+
+    // The menu opens on this machine. The next one is the new one, and the one after it can't be picked.
+    c.command("n");
+    c.click("machine-picker");
+    c.press("down");
+    c.press("enter");
+    c.until("picked", |s| s.here() == Some(added.id));
+    c.click("folder");
+    let dir = c.dir.to_str().unwrap().to_string();
+    c.write(dir.rsplit_once('/').unwrap().0);
+    c.write("/");
+    c.write(dir.rsplit_once('/').unwrap().1);
+    c.press("enter");
+    assert!(!c.sees("folder-picker"));
+    c.write("hello");
+    c.press("enter");
+    c.until("the reply", |s| s.items.last().is_some_and(|i| i.body["text"] == "You said hello"));
+    assert_eq!(c.state.read_with(c.cx, |s, _| s.thread().unwrap().thread.machine_id), added.id);
+
+    // Removing it takes two clicks, and forgets that it's the default.
+    c.state.update(c.cx, |s, cx| {
+        s.set(|p| p.default_machine = Some(added.id), cx);
+        s.set(|p| p.machines.retain(|m| m.machine.name != "asleep"), cx);
+        s.show_settings(Some(Page::Machines), cx);
+    });
+    c.click("remove");
+    assert!(c.state.read_with(c.cx, |s, _| find(s, "homelab")).is_some());
+    c.click("remove");
+    c.until("removed", |s| find(s, "homelab").is_none() && s.prefs.default_machine.is_none());
+}
+
+#[gpui_kit::test]
+fn settings_change_what_new_threads_start_with(cx: &mut TestAppContext) {
+    let dir = folder();
+    let mut c = launch(dir.clone(), cx);
+    c.models();
+    let id = c.create("one");
+    c.status(id, Status::Idle);
+    c.command(",");
+    c.click("Dark");
+    c.click("16");
+    c.click("16"); // it stays on
+    c.click("Comfortable");
+    c.click("General");
+    assert!(c.sees("machine-picker") && !c.sees("use-last"));
+    c.state.update(c.cx, |s, cx| s.set(|p| p.start = Some((Provider::OpenCode, "x/two".into())), cx));
+    assert!(c.sees("use-last"));
+    c.command("n");
+    c.write("on @one ");
+    let handles = |c: &mut Casper| c.state.read_with(c.cx, |s, _| crate::mentions::choices(&s.prefs, None).len());
+    assert_eq!(handles(&mut c), 6);
+    c.state.update(c.cx, |s, cx| s.show_settings(Some(Page::Providers), cx));
+    c.click("antigravity");
+    assert_eq!(handles(&mut c), 4, "a CLI that's off offers nothing");
+    c.click("antigravity");
+    assert_eq!(handles(&mut c), 6);
+    c.click("claude");
+
+    let again = c.cx.update(|cx| State::open(&dir, fake(), cx).unwrap());
+    c.cx.update(|cx| {
+        let p = &again.read(cx).prefs;
+        assert!(p.theme == Theme::Dark && p.density == Density::Comfortable && p.size == 16);
+        assert_eq!(p.start, Some((Provider::OpenCode, "x/two".into())));
+        assert_eq!(p.off, [Provider::Claude]);
+    });
+
+    // It starts with the default, not with the last one used.
+    c.command("n");
+    c.press("enter");
+    c.until("a thread", |s| s.thread().is_some_and(|t| t.thread.model == "x/two"));
 }
 
 #[gpui_kit::test]

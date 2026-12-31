@@ -1,4 +1,5 @@
 //! Preferences, and the last known machines, in one JSON file.
+use casper_core::agent::Provider;
 use casper_core::machines::MachineStatus;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -25,15 +26,32 @@ pub enum Density {
 pub struct Prefs {
     pub theme: Theme,
     pub density: Density,
+    /// The size of messages, in pixels.
+    pub size: u8,
     /// Whether the sidebar is visible.
     pub sidebar: bool,
+    /// The model new threads start with, or `None` for the last one used.
+    pub start: Option<(Provider, String)>,
+    /// The machine new threads start on, or `None` for this one.
+    pub default_machine: Option<i64>,
+    /// CLIs switched off in Settings.
+    pub off: Vec<Provider>,
     /// Asking the machines takes seconds, so their last answer shows until there's a new one.
     pub machines: Vec<MachineStatus>,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: Theme::default(), density: Density::default(), sidebar: true, machines: vec![] }
+        Self {
+            theme: Theme::default(),
+            density: Density::default(),
+            size: 14,
+            sidebar: true,
+            start: None,
+            default_machine: None,
+            off: vec![],
+            machines: vec![],
+        }
     }
 }
 

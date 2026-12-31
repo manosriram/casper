@@ -1,6 +1,10 @@
 //! The window's contents, and the small pieces its parts share.
 mod cards;
 mod composer;
+mod folder;
+mod machine_form;
+mod picker;
+mod settings;
 mod sidebar;
 mod transcript;
 
@@ -14,6 +18,7 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
 use composer::Composer;
+use settings::Settings;
 use sidebar::Sidebar;
 use std::time::Duration;
 use transcript::Transcript;
@@ -22,6 +27,8 @@ pub struct Shell {
     parts: Result<Parts, String>,
     /// Has the keyboard when nothing else does, so that keys always come by here.
     focus: FocusHandle,
+    /// The theme that was applied.
+    theme: prefs::Theme,
 }
 
 struct Parts {
@@ -29,25 +36,35 @@ struct Parts {
     sidebar: Entity<Sidebar>,
     transcript: Entity<Transcript>,
     composer: Entity<Composer>,
+    settings: Entity<Settings>,
 }
 
 impl Shell {
     /// `state` is the reason there's none if the threads couldn't be loaded.
     pub fn new(state: Result<Entity<State>, String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let pref = state.as_ref().map_or(prefs::Theme::System, |s| s.read(cx).prefs.theme);
-        theme::apply(pref, window.appearance(), cx);
-        window.observe_window_appearance(move |w, cx| theme::apply(pref, w.appearance(), cx)).detach();
+        let theme = state.as_ref().map_or(prefs::Theme::System, |s| s.read(cx).prefs.theme);
+        theme::apply(theme, window.appearance(), cx);
+        cx.observe_window_appearance(window, |this, w, cx| theme::apply(this.theme, w.appearance(), cx)).detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx)).detach();
         let parts = state.map(|state| {
-            cx.observe(&state, |_, _, cx| cx.notify()).detach();
+            cx.observe_in(&state, window, |this, state, window, cx| {
+                let theme = state.read(cx).prefs.theme;
+                if theme != this.theme {
+                    this.theme = theme;
+                    theme::apply(theme, window.appearance(), cx);
+                }
+                cx.notify();
+            })
+            .detach();
             let sidebar = cx.new(|cx| Sidebar::new(state.clone(), cx));
             let transcript = cx.new(|cx| Transcript::new(state.clone(), cx));
             let composer = cx.new(|cx| Composer::new(state.clone(), transcript.clone(), window, cx));
-            Parts { state, sidebar, transcript, composer }
+            let settings = cx.new(|cx| Settings::new(state.clone(), window, cx));
+            Parts { state, sidebar, transcript, composer, settings }
         });
-        Self { parts, focus }
+        Self { parts, focus, theme }
     }
 
     /// ⌥A and ⌥D answer the oldest request. Holding them doesn't answer the next one too.
@@ -73,7 +90,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = h_flex().id("page").track_focus(&self.focus).capture_key_down(cx.listener(Self::key));
         let page = page.size_full().items_start().text_size(px(13.)).line_height(relative(1.5));
-        let Parts { state, sidebar, transcript, composer } = match &self.parts {
+        let Parts { state, sidebar, transcript, composer, settings } = match &self.parts {
             Ok(it) => it,
             Err(e) => {
                 let text = SharedString::from(format!("casper couldn't load its threads: {e}"));
@@ -101,9 +118,7 @@ impl Render for Shell {
         let machine = thread.and_then(|t| s.machine(t.thread.machine_id)).map(|m| {
             let state = state.clone();
             let name = SharedString::from(format!("@{}", m.machine.name));
-            let on = div().size(px(7.)).rounded_full();
-            let off = Palette::of(cx).faint;
-            let on = if m.online { on.bg(cx.theme().success) } else { on.border_1().border_color(off) };
+            let on = online_dot(m.online, cx);
             Button::new("machine")
                 .custom(ButtonCustomVariant::new(cx).color(cx.theme().accent).foreground(cx.theme().muted_foreground))
                 .xsmall()
@@ -129,6 +144,7 @@ impl Render for Shell {
             v_flex().id("new").flex_1().min_h_0().items_center().p_6().child(space()).child(composer.clone())
         });
         let main = v_flex().id("main").flex_1().min_w_0().h_full().child(bar).children(chat).children(new);
+        let main = main.children(s.settings.map(|_| div().flex_1().min_h_0().child(settings.clone())));
         page.when(open, |d| d.child(sidebar.clone())).child(main)
     }
 }
@@ -145,6 +161,11 @@ fn icon_button(id: &'static str, icon: impl Into<Icon>, label: &'static str, cx:
         .hover(cx.theme().accent)
         .active(Palette::of(cx).active);
     Button::new(id).custom(look).small().icon(icon.into()).accessibility_label(label)
+}
+
+fn online_dot(online: bool, cx: &App) -> Div {
+    let dot = div().size(px(7.)).flex_shrink_0().rounded_full();
+    if online { dot.bg(cx.theme().success) } else { dot.border_1().border_color(Palette::of(cx).faint) }
 }
 
 fn provider_icon(provider: Provider, cx: &App) -> Icon {

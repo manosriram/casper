@@ -38,6 +38,8 @@ pub struct Transcript {
     scroller: Entity<MessageScrollerState>,
     /// Why the last thing that was asked for didn't happen.
     problem: Option<SharedString>,
+    /// The size its messages were measured with.
+    size: u8,
 }
 
 /// Text from an agent. It can't load anything, as that would tell whoever runs the server, and only opens web pages and
@@ -69,14 +71,18 @@ impl Transcript {
     pub fn new(state: Entity<State>, cx: &mut Context<Self>) -> Self {
         cx.subscribe(&state, |this, _, change, cx| this.changed(change, cx)).detach();
         cx.observe(&state, |this, _, cx| {
-            // A linked thread's card grows when it has said something.
+            let size = this.state.read(cx).prefs.size;
             let last = this.rows.len() + 1;
-            this.scroller.update(cx, |s, cx| s.remeasure_items(last..last + 1, cx));
+            // A linked thread's card grows when it has said something.
+            let changed = if size == this.size { last } else { 0 };
+            this.size = size;
+            this.scroller.update(cx, |s, cx| s.remeasure_items(changed..last + 1, cx));
             cx.notify();
         })
         .detach();
         let scroller = cx.new(|cx| MessageScrollerState::new(2, cx));
-        let mut this = Self { state, rows: vec![], scroller, problem: None };
+        let size = state.read(cx).prefs.size;
+        let mut this = Self { size, state, rows: vec![], scroller, problem: None };
         this.changed(&Change::All, cx);
         this
     }
@@ -274,7 +280,7 @@ fn message(text: String, s: &State, cx: &App) -> Div {
         font_weight: Some(FontWeight(550.)),
         ..Default::default()
     };
-    let named = pieces(&s.prefs.machines, &text, here).into_iter().filter(|p| !matches!(p.1, Piece::Text(_)));
+    let named = pieces(&s.prefs, &text, here).into_iter().filter(|p| !matches!(p.1, Piece::Text(_)));
     let named: Vec<_> = named.map(|(at, _)| (at, pill)).collect();
     let text = SelectableText::new("message", text).in_paint_order().highlights(named);
     let bubble = div().max_w(relative(0.85)).px_3().py_2().rounded(cx.theme().radius_lg).bg(Palette::of(cx).active);
@@ -290,7 +296,8 @@ impl Render for Transcript {
             this.update(cx, |t, cx| t.draw(n, cx))
         });
         let list = list.with_row_style(flush).with_bottom_fade(cx.theme().background);
-        div().id("transcript").test_support().size_full().text_size(px(14.)).line_height(relative(1.55)).child(list)
+        let text = div().text_size(px(self.size.into())).line_height(relative(1.55));
+        text.id("transcript").test_support().size_full().child(list)
     }
 }
 

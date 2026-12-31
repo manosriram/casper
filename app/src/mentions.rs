@@ -1,6 +1,7 @@
 //! `@model` and `@machine` in a message: which models and machines it names, and who gets it.
 //!
 //! `here` is the machine the message is written on. `None` is this one.
+use crate::prefs::Prefs;
 use casper_core::agent::{Info, Provider};
 use casper_core::machines::MachineStatus;
 use std::collections::HashSet;
@@ -35,14 +36,15 @@ pub enum Piece<'a> {
 }
 
 /// What the CLIs on a machine offer, or those on this one until that machine has answered.
-pub fn providers(machines: &[MachineStatus], here: Option<i64>) -> &[Info] {
+pub fn providers(prefs: &Prefs, here: Option<i64>) -> &[Info] {
+    let machines = &prefs.machines;
     let local = machines.iter().find(|m| m.machine.is_local).or(machines.first());
     let m = machines.iter().find(|m| Some(m.machine.id) == here).filter(|m| !m.providers.is_empty());
     m.or(local).map_or(&[], |m| &m.providers)
 }
 
-pub fn choices(machines: &[MachineStatus], here: Option<i64>) -> Vec<Choice> {
-    let usable = providers(machines, here).iter().filter(|p| p.problem.is_none());
+pub fn choices(prefs: &Prefs, here: Option<i64>) -> Vec<Choice> {
+    let usable = providers(prefs, here).iter().filter(|p| p.problem.is_none() && !prefs.off.contains(&p.id));
     let mut all: Vec<Choice> = usable
         .flat_map(|p| {
             p.models.iter().map(|m| Choice {
@@ -120,18 +122,18 @@ pub fn tidy(s: &str) -> String {
 }
 
 /// The name a model shows under.
-pub fn name_of(machines: &[MachineStatus], provider: Provider, model: &str) -> String {
-    let models = providers(machines, None).iter().filter(|p| p.id == provider).flat_map(|p| &p.models);
+pub fn name_of(prefs: &Prefs, provider: Provider, model: &str) -> String {
+    let models = providers(prefs, None).iter().filter(|p| p.id == provider).flat_map(|p| &p.models);
     let known = models.into_iter().find(|m| m.id == model || m.alias.as_deref() == Some(model));
     known.map_or_else(|| model.rsplit('/').next().unwrap_or(model).into(), |m| m.name.clone())
 }
 
 /// The model `@name` means: its handle, a CLI's own short name (`opus`), or any part of its id (`neon`, `opus-5`).
-pub fn find(machines: &[MachineStatus], name: &str, here: Option<i64>) -> Option<Choice> {
+pub fn find(prefs: &Prefs, name: &str, here: Option<i64>) -> Option<Choice> {
     let t = tidy(name);
-    let mut all = choices(machines, here);
+    let mut all = choices(prefs, here);
     if all.is_empty() {
-        all = choices(machines, None);
+        all = choices(prefs, None);
     }
     let part = |c: &Choice| {
         // Endings many models share name none of them.
@@ -163,14 +165,14 @@ pub fn typing(text: &str) -> Option<&str> {
 }
 
 /// `text` in pieces, with what it mentions apart.
-pub fn pieces<'a>(machines: &'a [MachineStatus], text: &'a str, here: Option<i64>) -> Vec<(Range<usize>, Piece<'a>)> {
+pub fn pieces<'a>(prefs: &'a Prefs, text: &'a str, here: Option<i64>) -> Vec<(Range<usize>, Piece<'a>)> {
     let mut out = vec![];
     let mut end = 0;
     for at in names(text) {
         let name = &text[at.start + 1..at.end];
-        let piece = match machines.iter().find(|m| m.machine.name.eq_ignore_ascii_case(name)) {
+        let piece = match prefs.machines.iter().find(|m| m.machine.name.eq_ignore_ascii_case(name)) {
             Some(m) => Piece::Machine(m),
-            None => match find(machines, name, here).or_else(|| find(machines, name, None)) {
+            None => match find(prefs, name, here).or_else(|| find(prefs, name, None)) {
                 Some(c) => Piece::Model(Choice { handle: name.into(), ..c }),
                 None => continue,
             },
@@ -192,14 +194,14 @@ pub fn pieces<'a>(machines: &'a [MachineStatus], text: &'a str, here: Option<i64
 /// - `on @homelab use @opus`: `opus` on `homelab`
 /// - `run the tests on @homelab`: this thread's model, `own`, on `homelab`, or the first one it has
 pub fn mentions(
-    machines: &[MachineStatus],
+    prefs: &Prefs,
     text: &str,
     own: Option<(Provider, &str)>,
     here: Option<i64>,
 ) -> Vec<Choice> {
     let mut out: Vec<Choice> = vec![];
     let mut waiting: Option<&MachineStatus> = None;
-    let named = pieces(machines, text, here).into_iter().map(|p| p.1).filter(|p| !matches!(p, Piece::Text(_)));
+    let named = pieces(prefs, text, here).into_iter().map(|p| p.1).filter(|p| !matches!(p, Piece::Text(_)));
     let mut named = named.peekable();
     while let Some(piece) = named.next() {
         let c = match piece {
@@ -218,7 +220,7 @@ pub fn mentions(
         }
         let c = match waiting.take() {
             Some(m) => {
-                let there = find(machines, &c.handle, Some(m.machine.id)).unwrap_or_else(|| c.clone());
+                let there = find(prefs, &c.handle, Some(m.machine.id)).unwrap_or_else(|| c.clone());
                 Choice { handle: c.handle, on: Some((m.machine.id, m.machine.name.clone())), ..there }
             }
             None => c,
@@ -229,7 +231,7 @@ pub fn mentions(
         }
     }
     if let Some(m) = waiting {
-        let mut all = choices(machines, Some(m.machine.id));
+        let mut all = choices(prefs, Some(m.machine.id));
         let at = own.and_then(|(p, model)| all.iter().position(|c| c.is(p, model))).unwrap_or(0);
         let chosen = if all.is_empty() {
             own.map(|(provider, model)| Choice {
@@ -264,7 +266,7 @@ pub mod tests {
         Info { id, name: id.name().into(), path: None, version: None, models: models.collect(), problem: None }
     }
 
-    fn machine(id: i64, name: &str, providers: Vec<Info>) -> MachineStatus {
+    pub fn machine(id: i64, name: &str, providers: Vec<Info>) -> MachineStatus {
         MachineStatus {
             machine: Machine {
                 id,
@@ -285,7 +287,7 @@ pub mod tests {
         }
     }
 
-    fn machines() -> Vec<MachineStatus> {
+    fn machines() -> Prefs {
         let claude = [
             ("claude-opus-5-6", "Opus 5.6", Some("opus")),
             ("claude-sonnet-5-20260101", "Sonnet 5", Some("sonnet")),
@@ -293,7 +295,7 @@ pub mod tests {
         let far = [("claude-opus-9", "Opus 9", Some("opus")), ("claude-far-1", "Far", None)];
         let gemini = [("gemini-4-neon-medium", "Neon", None), ("gemini-pro", "Pro", None)];
         let open = [("zen/claude-opus-5-6", "Opus", None), ("zen/big pickle (free)", "Pickle", None)];
-        vec![
+        let machines = vec![
             machine(1, "laptop", vec![
                 cli(Provider::Claude, &claude),
                 cli(Provider::Antigravity, &gemini),
@@ -301,7 +303,8 @@ pub mod tests {
             ]),
             machine(2, "homelab", vec![cli(Provider::Claude, &far)]),
             machine(3, "asleep", vec![]),
-        ]
+        ];
+        Prefs { machines, ..Prefs::default() }
     }
 
     /// Each target as `model@machine`, on a thread that runs Opus.
@@ -317,8 +320,10 @@ pub mod tests {
         let want = ["opus-5-6", "sonnet-5", "neon-medium", "pro", "zen/claude-opus-5-6", "big-pickle-free"];
         assert_eq!(handles, want);
         let mut broken = machines();
-        broken[0].providers[0].problem = Some("Sign in".into());
+        broken.machines[0].providers[0].problem = Some("Sign in".into());
         assert_eq!(choices(&broken, None).len(), 4, "a CLI with a problem offers nothing");
+        broken.off = vec![Provider::OpenCode];
+        assert_eq!(choices(&broken, None).len(), 2, "nor does one that's switched off");
     }
 
     #[test]
