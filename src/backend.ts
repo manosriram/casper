@@ -6,12 +6,32 @@ import { prefs, stored } from "./prefs";
 
 export type Status = "permission" | "working" | "idle";
 export type Provider = "claude" | "opencode" | "antigravity";
+export type MachineIconName = "mac-mini" | "macbook" | "server" | "android" | "node" | "";
+export type Machine = {
+  id: number;
+  name: string;
+  host: string;
+  user: string;
+  port: number | null;
+  icon: MachineIconName;
+  is_local: boolean;
+  last_seen: number | null;
+};
+export type MachineStatus = Machine & {
+  online: boolean;
+  cpu: string | null;
+  ram: string | null;
+  active_agents: number;
+  providers: ProviderInfo[];
+  error: string | null;
+};
 export type Thread = {
   id: number;
   title: string;
   folder: string;
   provider: Provider;
   model: string;
+  machine_id: number;
   status: Status;
   /** The thread this one was handed over from. */
   parent: number | null;
@@ -57,7 +77,14 @@ export const current = ref<number | null>(null);
 export const thread = computed(() => threads.value.find((t) => t.id === current.value));
 export const items = ref<Item[]>([]);
 /** The open page of Settings, if any. */
-export const settings = ref<"appearance" | "general" | "providers" | "about" | null>(null);
+export const settings = ref<"appearance" | "general" | "machines" | "providers" | "about" | null>(null);
+
+export const machines = ref<MachineStatus[]>(stored("machines", []));
+export const checkingMachines = ref(false);
+
+export const localMachine = computed(() => machines.value.find((m) => m.is_local) ?? machines.value[0]);
+export const machineById = (id?: number | null) =>
+  machines.value.find((m) => m.id === id) ?? localMachine.value;
 
 /** What the CLIs offer. Asking takes seconds, so the last answer shows until there's a new one. */
 export const providers = ref<ProviderInfo[]>(stored("providers", []));
@@ -73,8 +100,43 @@ export async function checkProviders() {
   }
 }
 
-export const choices = computed<Choice[]>(() => {
-  const all = providers.value
+export async function checkMachines() {
+  if (checkingMachines.value) return;
+  checkingMachines.value = true;
+  try {
+    if (!machines.value.length) {
+      const bare = await invoke<Machine[]>("list_machines");
+      machines.value = bare.map((m) => ({
+        ...m,
+        online: m.is_local,
+        cpu: null,
+        ram: null,
+        active_agents: 0,
+        providers: m.is_local ? providers.value : [],
+        error: null,
+      }));
+    }
+    const probed = await invoke<MachineStatus[]>("probe_machines");
+    machines.value = probed;
+    localStorage.setItem("machines", JSON.stringify(probed));
+    const local = probed.find((m) => m.is_local);
+    if (local?.providers.length) {
+      providers.value = local.providers;
+      localStorage.setItem("providers", JSON.stringify(local.providers));
+    }
+  } finally {
+    checkingMachines.value = false;
+  }
+}
+
+export function providersFor(machineId?: number | null): ProviderInfo[] {
+  const m = machineById(machineId);
+  if (m && m.providers.length) return m.providers;
+  return providers.value;
+}
+
+export function choicesFrom(list: ProviderInfo[]): Choice[] {
+  const all = list
     .filter((p) => !p.problem && !prefs.off.includes(p.id))
     .flatMap((p) => p.models.map((m) => ({ provider: p.id, model: m.id, name: m.name, alias: m.alias })));
   // `claude-opus-5-6` is `@opus-5-6`. If two CLIs have the same model, the later one keeps its full id.
@@ -86,7 +148,10 @@ export const choices = computed<Choice[]>(() => {
     taken.add(handle);
     return { ...c, handle };
   });
-});
+}
+
+export const choices = computed<Choice[]>(() => choicesFrom(providers.value));
+export const choicesFor = (machineId?: number | null) => choicesFrom(providersFor(machineId));
 export const nameOf = (provider: Provider, model: string) =>
   providers.value.find((p) => p.id === provider)?.models.find((m) => m.id === model || m.alias === model)?.name ?? model.split("/").pop()!;
 
@@ -106,7 +171,7 @@ function put(t: Thread) {
 export async function load() {
   await listen<Thread>("thread", (e) => put(e.payload));
   threads.value = await invoke<Thread[]>("threads");
-  checkProviders().catch(console.error);
+  checkMachines().catch(console.error);
 }
 
 let channel: Channel<Update> | undefined;
@@ -149,8 +214,14 @@ export async function open(id: number | null) {
 
 export type Pick = { provider: Provider; model: string };
 
-export async function create(folder: string, { provider, model }: Pick, text: string, then: Choice[]) {
-  const t = await invoke<Thread>("create_thread", { folder, provider, model, text, then });
+export async function create(
+  folder: string,
+  { provider, model }: Pick,
+  text: string,
+  then: Choice[],
+  machineId?: number | null,
+) {
+  const t = await invoke<Thread>("create_thread", { folder, provider, model, text, then, machineId: machineId ?? null });
   if (!threads.value.some((x) => x.id === t.id)) put(t);
   return t.id;
 }
@@ -160,7 +231,54 @@ export const send = (id: number, text: string, then: Choice[]) => invoke("send",
 export const answer = (id: number, item: number, allow: boolean) => invoke("answer", { id, item, allow });
 export const stop = (id: number) => invoke("stop", { id });
 export const setModel = (id: number, model: string) => invoke("set_model", { id, model });
-export const completeFolder = (prefix: string) => invoke<string[]>("complete_folder", { prefix });
+export const completeFolder = (prefix: string, machineId?: number | null) =>
+  invoke<string[]>("complete_folder", { prefix, machineId: machineId ?? null });
+
+export async function renameThread(id: number, title: string) {
+  const t = await invoke<Thread>("rename_thread", { id, title });
+  put(t);
+}
+export async function deleteThread(id: number) {
+  await invoke("delete_thread", { id });
+  threads.value = threads.value.filter((t) => t.id !== id);
+  if (current.value === id) open(null);
+}
+
+function upsertMachine(m: MachineStatus) {
+  const i = machines.value.findIndex((x) => x.id === m.id);
+  if (i >= 0) machines.value[i] = m;
+  else machines.value.push(m);
+  localStorage.setItem("machines", JSON.stringify(machines.value));
+}
+
+export async function addMachine(input: { name: string; host: string; user: string; port: number | null; icon: string }) {
+  const m = await invoke<Machine>("add_machine", input);
+  upsertMachine({ ...m, online: false, cpu: null, ram: null, active_agents: 0, providers: [], error: "Connecting…" });
+  const probed = await invoke<MachineStatus>("probe_machine", { id: m.id });
+  upsertMachine(probed);
+  return probed;
+}
+export async function updateMachine(input: { id: number; name: string; host: string; user: string; port: number | null; icon: string }) {
+  const m = await invoke<Machine>("update_machine", input);
+  const prev = machines.value.find((x) => x.id === m.id);
+  upsertMachine({
+    ...(prev ?? { online: m.is_local, cpu: null, ram: null, active_agents: 0, providers: [], error: null }),
+    ...m,
+  });
+  const probed = await invoke<MachineStatus>("probe_machine", { id: m.id });
+  upsertMachine(probed);
+  return probed;
+}
+export async function deleteMachine(id: number) {
+  await invoke("delete_machine", { id });
+  machines.value = machines.value.filter((m) => m.id !== id);
+  localStorage.setItem("machines", JSON.stringify(machines.value));
+}
+export async function installCli(machineId: number, provider: Provider) {
+  const probed = await invoke<MachineStatus>("install_cli", { machineId, provider });
+  upsertMachine(probed);
+  return probed;
+}
 
 /** `/Users/me/code/site` as `~/code/site`. */
 export const short = (path: string) => path.replace(/^\/(Users|home)\/[^/]+/, "~");

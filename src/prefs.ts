@@ -8,6 +8,8 @@ const defaults = {
   density: "compact" as "compact" | "comfortable",
   /** The model new threads start with, or `null` for the last one used. */
   start: null as { provider: Provider; model: string } | null,
+  /** The machine new threads start on, or `null` for this machine. */
+  defaultMachine: null as number | null,
   /** CLIs switched off in Settings. */
   off: [] as Provider[],
 };

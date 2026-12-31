@@ -1,13 +1,27 @@
 <script setup lang="ts">
 import { ChevronDown, ChevronRight, Folder } from "@lucide/vue";
 import { computed, nextTick, ref, useTemplateRef, watch } from "vue";
-import { completeFolder, create, open, short, threads, type Choice, type Pick } from "@/backend";
+import { completeFolder, create, localMachine, open, short, threads, type Choice, type Pick } from "@/backend";
+import { prefs } from "@/prefs";
 import { startWith } from "@/start";
 import Composer from "./Composer.vue";
+import MachinePicker from "./MachinePicker.vue";
 import ModelPicker from "./ModelPicker.vue";
 import { Button } from "./ui/button";
 
-const recent = computed(() => [...new Set(threads.value.map((t) => t.folder))].slice(0, 6));
+const chosenMachine = ref<number | null>(null);
+const machineId = computed({
+  get: () => chosenMachine.value ?? prefs.defaultMachine ?? localMachine.value?.id ?? null,
+  set: (id: number | null) => {
+    chosenMachine.value = id;
+    const prev = threads.value.find((t) => t.machine_id === id)?.folder;
+    folder.value = prev ?? "";
+    if (picking.value) loadFolders(typed.value);
+  },
+});
+const recent = computed(() =>
+  [...new Set(threads.value.filter((t) => !machineId.value || t.machine_id === machineId.value).map((t) => t.folder))].slice(0, 6),
+);
 const chosen = ref<Pick>();
 const model = computed({ get: () => chosen.value ?? startWith(), set: (v) => (chosen.value = v) });
 const folder = ref(recent.value[0] ?? "");
@@ -36,7 +50,7 @@ const shown = (f: string) => (typed.value.trim().startsWith("/") ? f : short(f))
 
 async function loadFolders(v: string) {
   const id = ++req;
-  const found = await completeFolder(v).catch(() => []);
+  const found = await completeFolder(v, machineId.value).catch(() => []);
   if (id === req) inside.value = found;
 }
 
@@ -87,7 +101,7 @@ async function submit(text: string, then: Choice[]) {
     throw "Choose the folder to work in.";
   }
   if (!model.value) throw "No CLI is ready. Check Providers in Settings.";
-  const id = await create(folder.value, model.value, text, then);
+  const id = await create(folder.value, model.value, text, then, machineId.value);
   open(id);
 }
 </script>
@@ -97,8 +111,19 @@ async function submit(text: string, then: Choice[]) {
     <div class="absolute inset-x-0 top-0 h-11" data-tauri-drag-region />
     <div class="scroll flex min-h-0 flex-1 flex-col items-center p-6">
       <div class="shrink basis-[34%]" />
-      <Composer draft="new" large placeholder="What should the agent do?" :own="model" :submit="submit" class="max-w-160 shrink-0">
-        <ModelPicker v-model="model" />
+      <Composer
+        draft="new"
+        large
+        placeholder="What should the agent do?"
+        :own="model"
+        :machine-id="machineId"
+        pick-machine
+        :submit="submit"
+        class="max-w-160 shrink-0"
+        @pick-machine="(id) => (machineId = id)"
+      >
+        <ModelPicker v-model="model" :machine-id="machineId" />
+        <MachinePicker v-model="machineId" />
         <Button type="button" variant="ghost" size="sm" class="min-w-0 shrink" :aria-expanded="picking" aria-label="Folder" @click="toggle()">
           <Folder class="size-3.5" /><span class="truncate">{{ folder ? short(folder) : "Choose folder" }}</span><ChevronDown class="size-3" />
         </Button>

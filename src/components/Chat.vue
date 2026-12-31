@@ -2,7 +2,7 @@
 import { useEventListener, useResizeObserver } from "@vueuse/core";
 import { ArrowLeft } from "@lucide/vue";
 import { computed, ref, useTemplateRef, watch } from "vue";
-import { answer, handOver, items, open, send, setModel, short, stop, threads, type Choice, type Thread } from "@/backend";
+import { answer, handOver, items, machineById, open, send, setModel, settings, short, stop, threads, type Choice, type Thread } from "@/backend";
 import { pieces } from "@/mentions";
 import Composer from "./Composer.vue";
 import Dot from "./Dot.vue";
@@ -16,6 +16,7 @@ import { Button } from "./ui/button";
 const props = defineProps<{ thread: Thread }>();
 
 const parent = computed(() => threads.value.find((t) => t.id === props.thread.parent));
+const host = computed(() => machineById(props.thread.machine_id));
 const asks = computed(() => items.value.filter((i) => i.kind === "permission" && i.open));
 /** A tool that waits for permission is already on its card. */
 const shown = computed(() => {
@@ -54,6 +55,16 @@ const submit = (text: string, to: Choice[], starts: boolean) => {
   <section class="flex min-w-0 flex-1 flex-col">
     <header class="flex h-11 shrink-0 items-center gap-2 border-b pr-2 pl-6" data-tauri-drag-region>
       <h1 class="pointer-events-none truncate text-sm">{{ thread.title }}</h1>
+      <button
+        v-if="host"
+        type="button"
+        class="inline-flex h-5.5 shrink-0 items-center gap-1.5 rounded-full bg-accent px-2 text-xs text-muted-foreground hover:bg-active hover:text-foreground"
+        title="Open machine settings"
+        @click="settings = 'machines'"
+      >
+        <span class="size-[7px] rounded-full" :class="host.online ? 'bg-ok' : 'border border-faint'" />
+        @{{ host.name }}
+      </button>
       <span class="pointer-events-none shrink-0 truncate px-2 text-xs text-muted-foreground">{{ short(thread.folder) }}</span>
     </header>
 
@@ -88,6 +99,7 @@ const submit = (text: string, to: Choice[], starts: boolean) => {
         placeholder="Reply, or type @ for a model"
         hands-over
         :own="thread"
+        :machine-id="thread.machine_id"
         :busy="thread.status !== 'idle'"
         :submit="submit"
         class="max-w-170"
@@ -96,6 +108,7 @@ const submit = (text: string, to: Choice[], starts: boolean) => {
         <ModelPicker
           :model-value="thread"
           :only="thread.provider"
+          :machine-id="thread.machine_id"
           :disabled="thread.status !== 'idle'"
           @update:model-value="(p) => p && attempt(setModel(thread.id, p.model))"
         />

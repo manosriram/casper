@@ -1,25 +1,27 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { choices, nameOf, providers, type Pick, type Provider } from "@/backend";
+import { choicesFor, nameOf, providersFor, type Pick, type Provider } from "@/backend";
 import { is } from "@/mentions";
 import ProviderIcon from "./ProviderIcon.vue";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "./ui/select";
 
 /** `only` limits the list to one CLI: a conversation can't move to another. */
-const props = defineProps<{ disabled?: boolean; only?: Provider }>();
+const props = defineProps<{ disabled?: boolean; only?: Provider; machineId?: number | null }>();
 const pick = defineModel<Pick | undefined>({ required: true });
 
+const list = computed(() => providersFor(props.machineId));
+const available = computed(() => choicesFor(props.machineId));
 const groups = computed(() =>
-  providers.value
+  list.value
     .filter((p) => !props.only || p.id === props.only)
-    .map((p) => ({ ...p, rows: choices.value.filter((c) => c.provider === p.id) }))
+    .map((p) => ({ ...p, rows: available.value.filter((c) => c.provider === p.id) }))
     .filter((p) => p.rows.length),
 );
-const cli = (id: Provider) => providers.value.find((p) => p.id === id)?.name ?? id;
+const cli = (id: Provider) => list.value.find((p) => p.id === id)?.name ?? id;
 const key = computed({
   get: () => {
     const p = pick.value;
-    return p && `${p.provider} ${choices.value.find((c) => is(c, p))?.model ?? p.model}`;
+    return p && `${p.provider} ${available.value.find((c) => is(c, p))?.model ?? p.model}`;
   },
   set: (v) => {
     const [provider, model] = (v ?? "").split(" ");
