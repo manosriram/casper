@@ -2,10 +2,13 @@
 use crate::state::{DB, State, base, short, tokio};
 use crate::{menus, shortcuts, ui::Shell};
 use casper_core::agent::Provider;
+use casper_core::store::Item;
 use casper_core::threads::Status;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, TestAppContext, Window, px, size};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext, Entity, KeyDownEvent, Keystroke, PlatformInput, TestAppContext, Window, px, size,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -77,6 +80,7 @@ impl Casper<'_> {
 
     fn until(&mut self, what: &str, done: impl Fn(&State) -> bool) {
         for _ in 0..600 {
+            self.cx.executor().advance_clock(Duration::from_millis(25)); // timers don't run by themselves here
             self.cx.run_until_parked();
             if self.state.read_with(self.cx, |s, _| done(s)) {
                 return;
@@ -86,10 +90,50 @@ impl Casper<'_> {
         panic!("never happened: {what}");
     }
 
+    /// Asks the CLIs which models they have, which `main` does at the start.
+    fn models(&mut self) {
+        let core = self.state.read_with(self.cx, |s, _| s.core());
+        let machines = tokio().block_on(core.probe_machines()).unwrap();
+        self.state.update(self.cx, |s, cx| s.set(|p| p.machines = machines, cx));
+    }
+
     fn create(&mut self, text: &'static str) -> i64 {
+        self.create_with(Provider::Claude, "opus", text)
+    }
+
+    fn create_with(&mut self, provider: Provider, model: &'static str, text: &'static str) -> i64 {
         let (core, dir) = (self.state.read_with(self.cx, |s, _| s.core()), self.dir.clone());
-        let new = async move { core.create(dir.to_str().unwrap(), Provider::Claude, "opus", text, vec![], None).await };
+        let new = async move { core.create(dir.to_str().unwrap(), provider, model, text, vec![], None).await };
         tokio().block_on(new).unwrap().thread.id
+    }
+
+    fn show(&mut self, id: i64) {
+        self.state.update(self.cx, |s, cx| s.show(Some(id), cx));
+    }
+
+    /// Types it key by key, as the suggestions follow the text.
+    fn write(&mut self, text: &str) {
+        for c in text.chars() {
+            self.with(|w, cx| w.input(&c.to_string(), cx));
+        }
+    }
+
+    fn draft(&self) -> String {
+        self.state.read_with(self.cx, |s, _| s.drafts.get(&s.current).cloned().unwrap_or_default())
+    }
+
+    fn label(&mut self, id: &'static str) -> String {
+        self.with(|w, _| w.find(id).label().unwrap_or_default().to_string())
+    }
+
+    /// The open thread's items, as their kind and what they say.
+    fn items(&self) -> Vec<(String, String)> {
+        let text = |i: &Item| i.body["text"].as_str().unwrap_or_default().to_string();
+        self.state.read_with(self.cx, |s, _| s.items.iter().map(|i| (i.kind.clone(), text(i))).collect())
+    }
+
+    fn file(&self) -> String {
+        std::fs::read_to_string(self.dir.join("a.txt")).unwrap()
     }
 
     fn status(&mut self, id: i64, status: Status) {
@@ -193,6 +237,169 @@ fn shortcuts_work_without_focus_and_preferences_are_kept(cx: &mut TestAppContext
     assert!(c.sees("new-thread"));
     c.command("w");
     assert!(c.cx.windows().is_empty());
+}
+
+/// Each CLI with a model of its fake.
+const CLIS: [(Provider, &str); 3] =
+    [(Provider::Claude, "opus"), (Provider::OpenCode, "x/one"), (Provider::Antigravity, "one")];
+
+#[gpui_kit::test]
+fn requests_are_answered_with_the_mouse_and_the_keyboard(cx: &mut TestAppContext) {
+    let mut c = launch(folder(), cx);
+    for (provider, model) in CLIS {
+        for (allow, key) in [(true, None), (true, Some("alt-a")), (false, None), (false, Some("alt-d"))] {
+            std::fs::write(c.dir.join("a.txt"), "hello\n").unwrap();
+            let id = c.create_with(provider, model, "edit");
+            c.show(id);
+            c.until("asked", |s| s.asks().count() == 1);
+            assert!(c.sees("permission") && !c.sees("summary"), "the tool that asks is only on the card");
+            if let Some(key) = key {
+                c.with(|w, cx| {
+                    let keystroke = Keystroke::parse(key).unwrap();
+                    let held = KeyDownEvent { keystroke, is_held: true, prefer_character_input: false };
+                    w.dispatch_event(PlatformInput::KeyDown(held), cx);
+                });
+                std::thread::sleep(Duration::from_millis(50));
+                c.until("still asked", |s| s.asks().count() == 1);
+                c.press(key);
+            } else {
+                c.click(if allow { "approve" } else { "deny" });
+            }
+            c.until("done", |s| s.asks().count() == 0 && s.thread().unwrap().status == Status::Idle);
+            assert_eq!(c.file(), if allow { "goodbye\n" } else { "hello\n" }, "{provider:?} {key:?}");
+            assert!(c.items().last().unwrap().1.starts_with("All done"));
+            c.click("summary");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn only_the_open_thread_streams_in(cx: &mut TestAppContext) {
+    let mut c = launch(folder(), cx);
+    let (first, second) = (c.create("hang"), c.create("two"));
+    c.status(second, Status::Idle);
+    c.show(first);
+    c.until("partial text", |s| s.items.last().is_some_and(|i| i.body["text"] == "partial"));
+    assert!(!c.sees("working"), "the tool says so");
+    // Back and forth without waiting: only the last one may arrive.
+    for id in [second, first, second, first, second] {
+        c.show(id);
+        assert!(c.items().is_empty());
+    }
+    c.until("loaded", |s| !s.items.is_empty());
+    let want = [("user".into(), "two".into()), ("text".into(), "You said two".into())];
+    assert_eq!(c.items(), want);
+    let core = c.state.read_with(c.cx, |s, _| s.core());
+    tokio().block_on(async { core.stop(first) });
+    c.status(first, Status::Idle);
+    assert_eq!(c.items(), want);
+    tokio().block_on(core.send(second, "more", vec![])).unwrap();
+    c.until("the reply", |s| s.items.last().unwrap().body["text"] == "You said more" && s.items.len() == 4);
+    c.command("n");
+    assert!(c.items().is_empty() && !c.sees("transcript"));
+}
+
+#[gpui_kit::test]
+fn the_keyboard_picks_suggestions_and_drafts_stay_with_their_thread(cx: &mut TestAppContext) {
+    let mut c = launch(folder(), cx);
+    let (first, second) = (c.create("one"), c.create("two"));
+    c.status(first, Status::Idle);
+    c.status(second, Status::Idle);
+    c.models();
+    c.show(first);
+    c.write("ask @op"); // opening a thread puts the keyboard in the message
+    assert!(c.sees("hits"));
+    c.press("down");
+    c.press("enter");
+    assert_eq!((c.draft(), c.sees("hits")), ("ask @opus-8 ".into(), false));
+    assert_eq!(c.label("route"), "Opens a linked thread with Opus 8");
+    c.write("@one");
+    c.press("escape");
+    assert!(!c.sees("hits"));
+    c.press("shift-enter");
+    assert_eq!(c.draft(), "ask @opus-8 @one\n");
+
+    c.show(second);
+    assert_eq!(c.draft(), "");
+    c.write("@tw");
+    c.press("tab");
+    assert_eq!(c.draft(), "@two ");
+    c.press("enter");
+    assert!(c.label("error").starts_with("Add what"));
+    assert_eq!((c.draft(), c.items().iter().any(|i| i.0 == "handoff")), ("@two ".into(), false));
+
+    c.show(first);
+    assert_eq!(c.draft(), "ask @opus-8 @one\n");
+    assert!(!c.sees("error"));
+    for left in ["ask @opus-8 @one", "ask @opus-8 ", "ask "] {
+        c.press("backspace"); // they're pills again, which go as a whole
+        assert_eq!(c.draft(), left);
+    }
+    c.write("@opus-9");
+    assert!(c.sees("hits"));
+    c.press("enter");
+    c.until("sent, as the name was typed in full", |s| s.items.iter().any(|i| i.body["text"] == "ask @opus-9"));
+}
+
+#[gpui_kit::test]
+fn a_turn_streams_stops_and_is_handed_over(cx: &mut TestAppContext) {
+    let mut c = launch(folder(), cx);
+    c.models();
+    for (n, (provider, model)) in CLIS.into_iter().enumerate() {
+        let id = c.create_with(provider, model, "one");
+        c.status(id, Status::Idle);
+        c.show(id);
+        c.write("more");
+        c.press("enter");
+        c.until("the reply", |s| s.items.last().is_some_and(|i| i.body["text"] == "You said more"));
+        c.status(id, Status::Idle);
+        assert_eq!(c.draft(), "");
+
+        c.write("hang");
+        c.click("send");
+        c.until("partial text", |s| s.items.last().is_some_and(|i| i.body["text"] == "partial"));
+        c.write("later");
+        c.press("enter");
+        assert_eq!((c.draft(), c.sees("send")), ("later".into(), false), "it's busy");
+        c.click("stop");
+        c.status(id, Status::Idle);
+
+        // Every CLI hands over to the next one.
+        let (to, name) = [("two", "two"), ("antigravity/one", "One"), ("opus", "Opus 9")][n];
+        c.press(if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" });
+        c.write(&format!("@{to} look again"));
+        assert_eq!(c.label("route"), format!("Opens a linked thread with {name}"));
+        c.press("enter");
+        c.until("handed over", |s| s.items.last().is_some_and(|i| i.kind == "handoff"));
+        c.until("a linked thread", |s| s.threads.iter().any(|t| t.thread.parent == Some(id)));
+        c.until("sent", |s| s.drafts.get(&Some(id)).is_none_or(|d| d.is_empty()));
+    }
+}
+
+#[gpui_kit::test]
+fn a_failed_send_keeps_the_draft(cx: &mut TestAppContext) {
+    let mut c = launch(folder(), cx);
+    c.dir = c.dir.join("site");
+    std::fs::create_dir(&c.dir).unwrap();
+    let id = c.create("one");
+    c.status(id, Status::Idle);
+    c.models();
+    c.show(id);
+    std::fs::rename(&c.dir, c.dir.with_extension("gone")).unwrap();
+    c.write("@two look");
+    c.press("enter");
+    for _ in 0..200 {
+        if c.sees("error") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        c.cx.run_until_parked();
+    }
+    assert!(c.sees("error"), "{:?} {:?}", c.draft(), c.items());
+    assert_eq!(c.draft(), "@two look");
+    std::fs::rename(c.dir.with_extension("gone"), &c.dir).unwrap();
+    c.press("enter");
+    c.until("handed over", |s| s.items.last().is_some_and(|i| i.kind == "handoff"));
 }
 
 #[gpui_kit::test]

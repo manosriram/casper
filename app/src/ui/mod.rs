@@ -1,19 +1,35 @@
 //! The window's contents, and the small pieces its parts share.
+mod cards;
+mod composer;
 mod sidebar;
+mod transcript;
 
 use crate::prefs;
-use crate::state::State;
+use crate::state::{Page, State, short};
 use crate::theme::{self, Palette};
 use casper_core::agent::Provider;
 use casper_core::threads::Status;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, TitleBar, h_flex};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
+use composer::Composer;
 use sidebar::Sidebar;
 use std::time::Duration;
+use transcript::Transcript;
 
-pub struct Shell(Result<(Entity<State>, Entity<Sidebar>), String>);
+pub struct Shell {
+    parts: Result<Parts, String>,
+    /// Has the keyboard when nothing else does, so that keys always come by here.
+    focus: FocusHandle,
+}
+
+struct Parts {
+    state: Entity<State>,
+    sidebar: Entity<Sidebar>,
+    transcript: Entity<Transcript>,
+    composer: Entity<Composer>,
+}
 
 impl Shell {
     /// `state` is the reason there's none if the threads couldn't be loaded.
@@ -21,18 +37,43 @@ impl Shell {
         let pref = state.as_ref().map_or(prefs::Theme::System, |s| s.read(cx).prefs.theme);
         theme::apply(pref, window.appearance(), cx);
         window.observe_window_appearance(move |w, cx| theme::apply(pref, w.appearance(), cx)).detach();
-        Self(state.map(|state| {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx)).detach();
+        let parts = state.map(|state| {
             cx.observe(&state, |_, _, cx| cx.notify()).detach();
             let sidebar = cx.new(|cx| Sidebar::new(state.clone(), cx));
-            (state, sidebar)
-        }))
+            let transcript = cx.new(|cx| Transcript::new(state.clone(), cx));
+            let composer = cx.new(|cx| Composer::new(state.clone(), transcript.clone(), window, cx));
+            Parts { state, sidebar, transcript, composer }
+        });
+        Self { parts, focus }
+    }
+
+    /// ⌥A and ⌥D answer the oldest request. Holding them doesn't answer the next one too.
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(p) = &self.parts else { return };
+        let allow = match e.keystroke.key.as_str() {
+            "a" => true,
+            "d" => false,
+            _ => return,
+        };
+        let s = p.state.read(cx);
+        let ask = s.asks().next().map(|i| i.id).filter(|_| s.settings.is_none());
+        let Some(ask) = ask.filter(|_| e.keystroke.modifiers == Modifiers::alt()) else { return };
+        window.prevent_default(); // ⌥A would type å
+        cx.stop_propagation();
+        if !e.is_held {
+            p.transcript.update(cx, |t, cx| t.answer(ask, allow, cx));
+        }
     }
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = h_flex().size_full().items_start().text_size(px(13.)).line_height(relative(1.5));
-        let (state, sidebar) = match &self.0 {
+        let page = h_flex().id("page").track_focus(&self.focus).capture_key_down(cx.listener(Self::key));
+        let page = page.size_full().items_start().text_size(px(13.)).line_height(relative(1.5));
+        let Parts { state, sidebar, transcript, composer } = match &self.parts {
             Ok(it) => it,
             Err(e) => {
                 let text = SharedString::from(format!("casper couldn't load its threads: {e}"));
@@ -42,7 +83,7 @@ impl Render for Shell {
         };
         let s = state.read(cx);
         let open = s.prefs.sidebar;
-        let title = s.thread().filter(|_| s.settings.is_none()).map(|t| SharedString::from(&t.thread.title));
+        let thread = s.thread().filter(|_| s.settings.is_none());
         let show = (!open).then(|| {
             let state = state.clone();
             icon_button("show-sidebar", IconName::PanelLeftOpen, "Show sidebar", cx)
@@ -50,13 +91,41 @@ impl Render for Shell {
                 .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set(|p| p.sidebar = true, cx)))
         });
         let bar = title_bar(cx.theme().background)
-            .when(title.is_some(), |b| b.border_color(cx.theme().border))
-            .pl(px(if open || window.is_fullscreen() { 24. } else { 80. }))
-            .child(h_flex().min_w_0().gap_2().children(show).children(title.map(|t| {
-                let h1 = div().id("title").role(Role::Heading).aria_level(1).aria_label(t.clone());
-                h1.min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight(550.)).child(t)
-            })));
-        page.when(open, |d| d.child(sidebar.clone())).child(div().id("main").flex_1().min_w_0().h_full().child(bar))
+            .when(thread.is_some(), |b| b.border_color(cx.theme().border))
+            .pl(px(if open || window.is_fullscreen() { 24. } else { 80. }));
+        let title = thread.map(|t| {
+            let title = SharedString::from(&t.thread.title);
+            let h1 = div().id("title").role(Role::Heading).aria_level(1).aria_label(title.clone());
+            h1.min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight(550.)).child(title)
+        });
+        let machine = thread.and_then(|t| s.machine(t.thread.machine_id)).map(|m| {
+            let state = state.clone();
+            let name = SharedString::from(format!("@{}", m.machine.name));
+            let on = div().size(px(7.)).rounded_full();
+            let off = Palette::of(cx).faint;
+            let on = if m.online { on.bg(cx.theme().success) } else { on.border_1().border_color(off) };
+            Button::new("machine")
+                .custom(ButtonCustomVariant::new(cx).color(cx.theme().accent).foreground(cx.theme().muted_foreground))
+                .xsmall()
+                .rounded(px(99.))
+                .px_2()
+                .accessibility_label(format!("{name}, {}", if m.online { "online" } else { "offline" }))
+                .tooltip("Open machine settings")
+                .child(h_flex().gap_1p5().text_size(px(12.)).child(on).child(name))
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.show_settings(Some(Page::Machines), cx)))
+        });
+        let folder = thread.map(|t| {
+            let folder = div().flex_shrink_0().px_2().text_size(px(12.)).text_color(cx.theme().muted_foreground);
+            folder.child(short(&t.thread.folder))
+        });
+        let about = h_flex().min_w_0().gap_2().children(show).children(title).children(machine).children(folder);
+        let bar = bar.child(about);
+        let chat = thread.map(|_| {
+            let composer = div().px_6().pt_2().pb_4().flex().justify_center().child(composer.clone());
+            v_flex().flex_1().min_h_0().child(div().flex_1().min_h_0().child(transcript.clone())).child(composer)
+        });
+        let main = v_flex().id("main").flex_1().min_w_0().h_full().child(bar).children(chat);
+        page.when(open, |d| d.child(sidebar.clone())).child(main)
     }
 }
 
@@ -98,4 +167,42 @@ fn dot(status: Status, cx: &App) -> Option<AnyElement> {
             Some(dot.bg(cx.theme().info).with_animation("pulse", pulse, |d, o| d.opacity(o)).into_any_element())
         }
     }
+}
+
+/// A line that can be clicked, or reached with Tab and pressed with Enter.
+fn item<I: Into<ElementId>, L: Into<SharedString>>(
+    id: I,
+    label: L,
+    current: bool,
+    cx: &App,
+) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<I, L> {
+    let ring = BoxShadow::new(px(0.), px(0.), cx.theme().ring).spread_radius(px(2.)).inset();
+    h_flex()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_selected(current)
+        .test_support()
+        .tab_index(0)
+        .focus_visible(|s| s.shadow(vec![ring]))
+        .w_full()
+        .h(px(32.))
+        .flex_shrink_0()
+        .gap_2()
+        .px_2()
+        .rounded(cx.theme().radius)
+        .text_color(cx.theme().muted_foreground)
+        .hover(|s| s.bg(cx.theme().accent).text_color(cx.theme().foreground))
+        .when(current, |d| d.bg(Palette::of(cx).active).text_color(cx.theme().foreground))
+}
+
+fn machine_icon(icon: &str) -> Icon {
+    let svg: &[u8] = match icon {
+        "mac-mini" => include_bytes!("../../assets/mac-mini.svg"),
+        "macbook" => include_bytes!("../../assets/macbook.svg"),
+        "server" => include_bytes!("../../assets/server.svg"),
+        "android" => include_bytes!("../../assets/android.svg"),
+        _ => include_bytes!("../../assets/computer.svg"),
+    };
+    Icon::default().data(svg).size(px(14.)).flex_shrink_0()
 }

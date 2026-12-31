@@ -1,0 +1,308 @@
+//! The open thread's messages. Only the ones in sight are drawn.
+use super::dot;
+use crate::mentions::{Piece, pieces};
+use crate::state::{Change, State};
+use crate::theme::Palette;
+use casper_core::store::Item;
+use casper_core::threads::Status;
+use gpui_kit::assets::IconName;
+use gpui_kit::base::SelectableText;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewState};
+use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::{prelude::*, *};
+use std::rc::Rc;
+use std::sync::LazyLock;
+
+/// What a message's view keeps.
+#[derive(Default)]
+pub struct Row {
+    /// The Markdown in it: a reply, or a plan to approve.
+    pub text: Option<Entity<TextViewState>>,
+    /// Whether a tool shows its details.
+    pub open: bool,
+    /// Whether long text is there in full.
+    pub all: bool,
+    /// A diff's lines and their number, and for which colours and `all`.
+    pub diff: Option<((bool, bool), Lines)>,
+}
+
+type Lines = Rc<(Vec<super::cards::Line>, usize)>;
+
+pub struct Transcript {
+    pub state: Entity<State>,
+    /// One for each of the state's items.
+    rows: Vec<Row>,
+    /// Has a row above the items, for the thread they came from, and one below them, for what's going on.
+    scroller: Entity<MessageScrollerState>,
+    /// Why the last thing that was asked for didn't happen.
+    problem: Option<SharedString>,
+}
+
+/// Text from an agent. It can't load anything, as that would tell whoever runs the server, and only opens web pages and
+/// mail.
+pub fn markdown(text: &Entity<TextViewState>) -> TextView {
+    static PLAIN: LazyLock<MarkdownExtensions> = LazyLock::new(|| MarkdownExtensions::default().raw_html(false));
+    TextView::new(text)
+        .selectable(true)
+        .markdown_extensions(PLAIN.clone())
+        .image_source(|_| ImageSource::from("not loaded"))
+        .on_link_click(|url, _, _, cx| {
+            if opens(url) {
+                cx.open_url(url);
+            }
+        })
+}
+
+fn opens(url: &str) -> bool {
+    let scheme = url.split_once(':').map(|(scheme, _)| scheme.to_ascii_lowercase());
+    scheme.is_some_and(|s| ["http", "https", "mailto"].contains(&s.as_str()))
+}
+
+/// Tool calls and answered requests are lines that belong together.
+fn is_line(i: &Item) -> bool {
+    i.kind == "tool" || i.kind == "permission" && !i.open
+}
+
+impl Transcript {
+    pub fn new(state: Entity<State>, cx: &mut Context<Self>) -> Self {
+        cx.subscribe(&state, |this, _, change, cx| this.changed(change, cx)).detach();
+        cx.observe(&state, |this, _, cx| {
+            // A linked thread's card grows when it has said something.
+            let last = this.rows.len() + 1;
+            this.scroller.update(cx, |s, cx| s.remeasure_items(last..last + 1, cx));
+            cx.notify();
+        })
+        .detach();
+        let scroller = cx.new(|cx| MessageScrollerState::new(2, cx));
+        let mut this = Self { state, rows: vec![], scroller, problem: None };
+        this.changed(&Change::All, cx);
+        this
+    }
+
+    fn changed(&mut self, change: &Change, cx: &mut Context<Self>) {
+        let items = self.state.read(cx).items.len();
+        match change {
+            Change::All => {
+                self.problem = None;
+                self.rows = (0..items).map(|_| Row::default()).collect();
+                (0..items).for_each(|i| self.fill(i, cx));
+                self.scroller.update(cx, |s, cx| s.reset(items + 2, cx));
+            }
+            Change::New => {
+                for i in self.rows.len()..items {
+                    self.rows.push(Row::default());
+                    self.fill(i, cx);
+                    self.scroller.update(cx, |s, cx| s.splice(i + 1..i + 1, 1, cx));
+                    self.measure_tool_of(i, cx);
+                }
+            }
+            Change::Item(i) if *i < items => {
+                self.rows[*i].diff = None;
+                self.fill(*i, cx);
+                self.measure(*i, cx);
+                self.measure_tool_of(*i, cx);
+            }
+            Change::Item(_) => {}
+        }
+        cx.notify();
+    }
+
+    /// Gives an item's Markdown to its view.
+    fn fill(&mut self, i: usize, cx: &mut Context<Self>) {
+        let item = &self.state.read(cx).items[i];
+        let text = match item.kind.as_str() {
+            "text" => &item.body["text"],
+            "permission" if item.body["name"] == "ExitPlanMode" => &item.body["input"]["plan"],
+            _ => return,
+        };
+        let Some(text) = text.as_str().map(String::from).filter(|t| !t.is_empty()) else { return };
+        match &self.rows[i].text {
+            Some(view) => view.update(cx, |v, cx| v.set_text(&text, cx)),
+            None => self.rows[i].text = Some(cx.new(|cx| TextViewState::markdown(&text, cx))),
+        }
+    }
+
+    fn measure(&self, i: usize, cx: &mut Context<Self>) {
+        self.scroller.update(cx, |s, cx| s.remeasure_items(i + 1..i + 2, cx));
+    }
+
+    /// A tool is hidden while its request is open.
+    fn measure_tool_of(&self, i: usize, cx: &mut Context<Self>) {
+        let items = &self.state.read(cx).items;
+        let of = &items[i].body["tool_id"];
+        if items[i].kind == "permission"
+            && let Some(tool) = items.iter().rposition(|t| t.kind == "tool" && t.body["tool_id"] == *of)
+        {
+            self.measure(tool, cx);
+        }
+    }
+
+    pub fn toggle(&mut self, id: i64, change: impl FnOnce(&mut Row), cx: &mut Context<Self>) {
+        if let Some(i) = self.state.read(cx).items.iter().position(|i| i.id == id) {
+            change(&mut self.rows[i]);
+            self.measure(i, cx);
+            cx.notify();
+        }
+    }
+
+    /// Does what was asked, and shows why if it can't be done.
+    pub fn attempt(&mut self, done: impl Future<Output = Result<(), String>> + 'static, cx: &mut Context<Self>) {
+        let thread = self.state.read(cx).current;
+        cx.spawn(async move |this, cx| {
+            let problem = done.await.err().map(SharedString::from);
+            this.update(cx, |this, cx| {
+                if this.state.read(cx).current == thread {
+                    this.problem = problem;
+                    this.measure(this.rows.len(), cx);
+                    cx.notify();
+                }
+            })
+        })
+        .detach();
+    }
+
+    pub fn answer(&mut self, item: i64, allow: bool, cx: &mut Context<Self>) {
+        let s = self.state.read(cx);
+        if let Some(thread) = s.current {
+            let answered = s.answer(thread, item, allow);
+            self.attempt(answered, cx);
+        }
+    }
+
+    pub fn follow(&self, cx: &mut Context<Self>) {
+        self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+    }
+
+    /// Whether the item shows at all.
+    fn shows(items: &[Item], n: usize) -> bool {
+        let i = &items[n];
+        match i.kind.as_str() {
+            "text" => i.body["text"].as_str().is_some_and(|t| !t.is_empty()),
+            // One that waits for permission is already on that card.
+            "tool" => {
+                let id = &i.body["tool_id"];
+                !items.iter().rev().any(|a| a.kind == "permission" && a.open && a.body["tool_id"] == *id)
+            }
+            _ => true,
+        }
+    }
+
+    fn draw(&mut self, n: usize, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.state.clone();
+        let s = state.read(cx);
+        let column = |content: AnyElement| {
+            let column = div().w_full().max_w(px(680.)).child(content);
+            div().w_full().px_6().flex().justify_center().child(column)
+        };
+        let Some(n) = n.checked_sub(1) else { return column(self.origin(s, cx)).into_any_element() };
+        let Some(i) = s.items.get(n) else { return column(self.footer(s, cx)).into_any_element() };
+        let id = ("item", i.id as u64);
+        if !Self::shows(&s.items, n) {
+            return div().id(id).into_any_element();
+        }
+        // Taken out while it's drawn, as drawing needs the rest of `self` too.
+        let mut row = std::mem::take(&mut self.rows[n]);
+        let folder = s.thread().map_or("", |t| t.thread.folder.as_str());
+        let content = match i.kind.as_str() {
+            "text" => div().children(row.text.as_ref().map(markdown)).into_any_element(),
+            "tool" => self.tool(i, &mut row, folder, cx),
+            "permission" => {
+                let first = s.asks().next().is_some_and(|a| a.id == i.id);
+                self.permission(i, &mut row, folder, first, cx)
+            }
+            kind => {
+                let text = i.body["text"].as_str().unwrap_or_default().to_string();
+                if kind == "note" {
+                    let failed = i.body["error"] == true;
+                    let colour = if failed { cx.theme().danger } else { cx.theme().muted_foreground };
+                    let note = SelectableText::new("note", text).in_paint_order();
+                    div().text_size(px(13.)).text_color(colour).child(note).into_any_element()
+                } else {
+                    let to = i.body["thread"].as_i64().and_then(|id| self.handoff(id, s, cx));
+                    v_flex().gap_4().child(message(text, s, cx)).children(to).into_any_element()
+                }
+            }
+        };
+        self.rows[n] = row;
+        let before = (0..n).rev().find(|n| Self::shows(&s.items, *n)).map(|n| &s.items[n]);
+        let gap = if is_line(i) && before.is_some_and(is_line) { 0. } else { 12. };
+        column(content).id(id).test_support().pt(px(gap)).into_any_element()
+    }
+
+    /// The thread this one was handed over from.
+    fn origin(&self, s: &State, cx: &Context<Self>) -> AnyElement {
+        let parent = s.thread().and_then(|t| t.thread.parent);
+        let Some(parent) = s.threads.iter().find(|t| Some(t.thread.id) == parent) else {
+            return div().into_any_element();
+        };
+        let id = parent.thread.id;
+        let label = format!("Handed over from {}, with its conversation", parent.thread.title);
+        let back = Button::new("origin").ghost().small().icon(IconName::ArrowLeft).label(label).max_w_full();
+        let back = back.text_color(cx.theme().muted_foreground);
+        let open = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+            this.state.update(cx, |s, cx| s.show(Some(id), cx));
+        });
+        let back = back.on_click(open);
+        h_flex().pt_2().child(back).into_any_element()
+    }
+
+    /// What's going on, or went wrong.
+    fn footer(&self, s: &State, cx: &Context<Self>) -> AnyElement {
+        // A tool or a request that's open says so itself.
+        let quiet = s.thread().is_some_and(|t| t.status == Status::Working)
+            && !s.items.iter().any(|i| i.open && i.kind != "text");
+        let muted = cx.theme().muted_foreground;
+        let working = quiet.then(|| {
+            let line = h_flex().id("working").test_support().h(px(32.)).gap_2().px_2().text_color(muted);
+            line.children(dot(Status::Working, cx)).child("Working")
+        });
+        let problem = self.problem.clone().map(|p| {
+            let alert = div().id("problem").test_support().role(Role::Alert).aria_label(p.clone());
+            alert.text_color(cx.theme().danger).child(SelectableText::new("text", p).in_paint_order())
+        });
+        v_flex().pt_3().pb_2().gap_3().text_size(px(13.)).children(working).children(problem).into_any_element()
+    }
+}
+
+/// What the user wrote. The models and machines it names stand out.
+fn message(text: String, s: &State, cx: &App) -> Div {
+    let here = s.thread().map(|t| t.thread.machine_id);
+    let pill = HighlightStyle {
+        background_color: Some(cx.theme().popover),
+        font_weight: Some(FontWeight(550.)),
+        ..Default::default()
+    };
+    let named = pieces(&s.prefs.machines, &text, here).into_iter().filter(|p| !matches!(p.1, Piece::Text(_)));
+    let named: Vec<_> = named.map(|(at, _)| (at, pill)).collect();
+    let text = SelectableText::new("message", text).in_paint_order().highlights(named);
+    let bubble = div().max_w(relative(0.85)).px_3().py_2().rounded(cx.theme().radius_lg).bg(Palette::of(cx).active);
+    div().w_full().flex().justify_end().child(bubble.child(text))
+}
+
+impl Render for Transcript {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        // The gaps are the rows' own.
+        let flush = StyleRefinement::default().p_0();
+        let list = MessageScroller::new("messages", self.scroller.clone(), move |n, _, cx| {
+            this.update(cx, |t, cx| t.draw(n, cx))
+        });
+        let list = list.with_row_style(flush).with_bottom_fade(cx.theme().background);
+        div().id("transcript").test_support().size_full().text_size(px(14.)).line_height(relative(1.55)).child(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_web_pages_and_mail_open() {
+        for url in ["https://a.b", "HTTP://a.b", "mailto:me@a.b"] {
+            assert!(super::opens(url), "{url}");
+        }
+        for url in ["file:///etc/passwd", "javascript:alert(1)", "vscode://x", "/etc/passwd", "a.b", ""] {
+            assert!(!super::opens(url), "{url}");
+        }
+    }
+}

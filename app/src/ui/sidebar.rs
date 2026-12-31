@@ -1,5 +1,5 @@
 //! The thread list, grouped by status, or the pages of Settings.
-use super::{dot, icon_button, provider_icon, title_bar};
+use super::{dot, icon_button, item, provider_icon, title_bar};
 use crate::prefs::Density;
 use crate::state::{Page, State, base, short};
 use crate::theme::Palette;
@@ -20,33 +20,6 @@ pub struct Sidebar {
     /// The row whose delete button was clicked once.
     confirming: Option<i64>,
     renaming: Option<(i64, Entity<InputState>, Subscription)>,
-}
-
-/// A line that can be clicked, or reached with Tab and pressed with Enter.
-fn item<I: Into<ElementId>, L: Into<SharedString>>(
-    id: I,
-    label: L,
-    current: bool,
-    cx: &App,
-) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<I, L> {
-    let ring = BoxShadow::new(px(0.), px(0.), cx.theme().ring).spread_radius(px(2.)).inset();
-    h_flex()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .aria_selected(current)
-        .test_support()
-        .tab_index(0)
-        .focus_visible(|s| s.shadow(vec![ring]))
-        .w_full()
-        .h(px(32.))
-        .flex_shrink_0()
-        .gap_2()
-        .px_2()
-        .rounded(cx.theme().radius)
-        .text_color(cx.theme().muted_foreground)
-        .hover(|s| s.bg(cx.theme().accent).text_color(cx.theme().foreground))
-        .when(current, |d| d.bg(Palette::of(cx).active).text_color(cx.theme().foreground))
 }
 
 impl Sidebar {

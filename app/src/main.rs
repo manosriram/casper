@@ -1,11 +1,12 @@
 //! casper: startup, the window, menus, shortcuts and quitting.
-#[allow(dead_code, reason = "the chat uses it next")]
+mod highlight;
 mod mentions;
 mod prefs;
 mod state;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod tools;
 mod ui;
 
 use gpui_kit::base::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};

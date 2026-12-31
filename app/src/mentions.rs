@@ -286,7 +286,11 @@ pub mod tests {
     }
 
     fn machines() -> Vec<MachineStatus> {
-        let claude = [("claude-opus-5-6", "Opus 5.6", Some("opus")), ("claude-sonnet-5-20260101", "Sonnet 5", Some("sonnet"))];
+        let claude = [
+            ("claude-opus-5-6", "Opus 5.6", Some("opus")),
+            ("claude-sonnet-5-20260101", "Sonnet 5", Some("sonnet")),
+        ];
+        let far = [("claude-opus-9", "Opus 9", Some("opus")), ("claude-far-1", "Far", None)];
         let gemini = [("gemini-4-neon-medium", "Neon", None), ("gemini-pro", "Pro", None)];
         let open = [("zen/claude-opus-5-6", "Opus", None), ("zen/big pickle (free)", "Pickle", None)];
         vec![
@@ -295,7 +299,7 @@ pub mod tests {
                 cli(Provider::Antigravity, &gemini),
                 cli(Provider::OpenCode, &open),
             ]),
-            machine(2, "homelab", vec![cli(Provider::Claude, &[("claude-opus-9", "Opus 9", Some("opus")), ("claude-far-1", "Far", None)])]),
+            machine(2, "homelab", vec![cli(Provider::Claude, &far)]),
             machine(3, "asleep", vec![]),
         ]
     }

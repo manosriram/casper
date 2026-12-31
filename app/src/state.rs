@@ -1,11 +1,14 @@
 //! What the UI knows, and its calls to the core.
 //!
 //! Every call runs on Tokio: some of the core's plain functions spawn tasks, and others block.
+use crate::mentions::Choice;
 use crate::prefs::Prefs;
 use casper_core::machines::MachineStatus;
-use casper_core::store::Store;
-use casper_core::threads::{Manager, Status, Summary};
-use gpui_kit::{App, AppContext, Context, Entity};
+use casper_core::store::{Item, Store};
+use casper_core::threads::{Manager, Status, Summary, Target, Update};
+use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Task};
+use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -43,16 +46,38 @@ impl Page {
         [Self::Appearance, Self::General, Self::Machines, Self::Providers, Self::Integrations, Self::About];
 }
 
+/// What happened to `items`. Several changes can be in there by the time the first of them is heard of.
+pub enum Change {
+    /// They're another thread's, or were just loaded.
+    All,
+    /// There's one more at the end.
+    New,
+    /// This one is different.
+    Item(usize),
+}
+
+type Updates = mpsc::UnboundedSender<Update>;
+
 pub struct State {
     core: Arc<Manager>,
     file: PathBuf,
+    /// Threads to open. One task opens them in turn, so that the last one asked for stays open.
+    wanted: mpsc::UnboundedSender<(i64, Updates)>,
+    /// Reads the open thread's updates. Replacing it drops the ones still on their way.
+    updates: Option<Task<()>>,
     pub prefs: Prefs,
     pub threads: Vec<Summary>,
     /// The open thread, or `None` on New Thread.
     pub current: Option<i64>,
     /// The open page of Settings, if any.
     pub settings: Option<Page>,
+    /// What's in the open thread.
+    pub items: Vec<Item>,
+    /// Unsent text, by thread. `None` is New Thread's.
+    pub drafts: HashMap<Option<i64>, String>,
 }
+
+impl EventEmitter<Change> for State {}
 
 impl State {
     /// `path` is where to look for the CLIs. Without it, that's the login shell's `PATH`.
@@ -69,6 +94,13 @@ impl State {
         if prefs.machines.is_empty() {
             prefs.machines = core.machines()?.into_iter().map(not_asked_yet).collect();
         }
+        let (wanted, mut asked) = mpsc::unbounded_channel::<(i64, Updates)>();
+        let opener = core.clone();
+        tokio().spawn(async move {
+            while let Some((id, tell)) = asked.recv().await {
+                report(opener.open(id, Box::new(move |u| drop(tell.send(u)))));
+            }
+        });
         Ok(cx.new(|cx| {
             cx.spawn(async move |this, cx| {
                 while let Some(s) = news.recv().await {
@@ -78,7 +110,18 @@ impl State {
                 }
             })
             .detach();
-            Self { core, file, prefs, threads, current: None, settings: None }
+            Self {
+                core,
+                file,
+                wanted,
+                updates: None,
+                prefs,
+                threads,
+                current: None,
+                settings: None,
+                items: vec![],
+                drafts: HashMap::new(),
+            }
         }))
     }
 
@@ -152,8 +195,89 @@ impl State {
 
     /// Opens a thread, or New Thread for `None`.
     pub fn show(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
-        (self.current, self.settings) = (id, None);
+        self.settings = None;
         cx.notify();
+        if id == self.current {
+            return;
+        }
+        (self.current, self.updates) = (id, None);
+        self.items.clear();
+        cx.emit(Change::All);
+        let Some(id) = id else { return };
+        let (tell, mut news) = mpsc::unbounded_channel();
+        let _ = self.wanted.send((id, tell));
+        self.updates = Some(cx.spawn(async move |this, cx| {
+            // Text comes in many small pieces. Everything that's waiting is drawn at once.
+            let mut batch = vec![];
+            while news.recv_many(&mut batch, usize::MAX).await > 0 {
+                let applied = this.update(cx, |this, cx| {
+                    for u in batch.drain(..) {
+                        this.apply(u, cx);
+                    }
+                    cx.notify();
+                });
+                if applied.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+            }
+        }));
+    }
+
+    fn apply(&mut self, u: Update, cx: &mut Context<Self>) {
+        let find = |items: &[Item], id| items.iter().rposition(|i| i.id == id);
+        cx.emit(match u {
+            Update::Items { items } => {
+                self.items = items;
+                Change::All
+            }
+            Update::Item { item } => match find(&self.items, item.id) {
+                Some(i) => {
+                    self.items[i] = item;
+                    Change::Item(i)
+                }
+                None => {
+                    self.items.push(item);
+                    Change::New
+                }
+            },
+            Update::Text { id, delta } => {
+                let Some(i) = find(&self.items, id) else { return };
+                let Value::String(text) = &mut self.items[i].body["text"] else { return };
+                text.push_str(&delta);
+                Change::Item(i)
+            }
+        });
+    }
+
+    /// The open thread's unanswered permission requests, oldest first.
+    pub fn asks(&self) -> impl Iterator<Item = &Item> {
+        self.items.iter().filter(|i| i.kind == "permission" && i.open)
+    }
+
+    /// `then` are the models that take over afterwards, in order.
+    pub fn send(&self, id: i64, text: String, then: &[Choice]) -> impl Future<Output = Result<(), String>> + use<> {
+        let then = targets(then);
+        self.call(move |core| async move { core.send(id, &text, then).await })
+    }
+
+    /// Opens a linked thread with the first model. Each of the others takes over when the one before is done.
+    pub fn hand_over(&self, id: i64, to: &[Choice], text: String) -> impl Future<Output = Result<(), String>> + use<> {
+        let to = targets(to);
+        self.call(move |core| async move { core.hand_over(id, to, &text).await.map(drop) })
+    }
+
+    pub fn answer(&self, id: i64, item: i64, allow: bool) -> impl Future<Output = Result<(), String>> + use<> {
+        self.call(move |core| async move { core.answer(id, item, allow) })
+    }
+
+    pub fn stop(&self, id: i64) {
+        let core = self.core.clone();
+        tokio().spawn(async move { core.stop(id) });
+    }
+
+    pub fn set_model(&self, id: i64, model: String) -> impl Future<Output = Result<(), String>> + use<> {
+        self.call(move |core| async move { core.set_model(id, &model) })
     }
 
     pub fn show_settings(&mut self, page: Option<Page>, cx: &mut Context<Self>) {
@@ -172,8 +296,9 @@ impl State {
         cx.spawn(async move |this, cx| match deleted.await {
             Ok(()) => drop(this.update(cx, |this, cx| {
                 this.threads.retain(|t| t.thread.id != id);
+                this.drafts.remove(&Some(id));
                 if this.current == Some(id) {
-                    this.current = None;
+                    this.show(None, cx);
                 }
                 cx.notify();
             })),
@@ -181,6 +306,16 @@ impl State {
         })
         .detach();
     }
+}
+
+fn targets(to: &[Choice]) -> Vec<Target> {
+    let target = |c: &Choice| Target {
+        provider: c.provider,
+        model: c.model.clone(),
+        handle: c.handle.clone(),
+        machine_id: c.on.as_ref().map(|m| m.0),
+    };
+    to.iter().map(target).collect()
 }
 
 fn not_asked_yet(machine: casper_core::store::Machine) -> MachineStatus {
