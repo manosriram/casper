@@ -1,22 +1,57 @@
-<img src="designs/app-icon.png" width="96" alt="Wisp, a white ghost with a ribbon tail">
+<div align="center">
+  <img src="designs/app-icon.png" width="112" alt="App icon: Wisp, a white ghost with a ribbon tail">
+  <h1>casper</h1>
+  <p>A desktop client for running AI coding agents across your own machines.</p>
+</div>
 
-# casper
+casper brings Claude Code, OpenCode and Antigravity into a single chat interface. It runs the CLIs you already have installed, on your computer or on remote machines over SSH, and shows you which agents are working and which are waiting for a decision.
 
-A calm desktop app for running coding agents on your own machines: Claude Code, OpenCode and Antigravity, side by side, with no raw terminal.
+> [!NOTE]
+> casper is in early development. There is no release yet, and the sections below describe the intended design.
 
-> Early days: nothing to install yet.
+## Features
 
-## What it will do
+- **Concurrent threads.** Run dozens of agents side by side. Threads that need approval move to the top.
+- **Structured output.** Messages, tool calls and file diffs are rendered natively instead of as terminal output.
+- **Explicit permissions.** Review the exact command or edit before approving or denying it.
+- **Model handoff.** Mention a model, such as `@opus`, to continue in a linked thread with the conversation's context.
+- **Remote machines.** Run agents on any host reachable over Tailscale and SSH. Only the agent CLI is required on the host.
+- **Shared integrations.** Connect a service once and make it available to every agent through MCP.
+- **Live preview.** View the application an agent is building next to the conversation.
 
-- Run many agent threads at once and show which ones need you
-- Show edits as diffs, and ask before an agent does something that needs permission
-- Hand a thread to another model with `@model`
-- Run agents on your other machines over Tailscale and SSH, with no daemon to install
-- Give every agent the same integrations, starting with Backrest and Immich
-- Preview what an agent is building next to the chat
+## Architecture
 
-## Built with
+| Layer | Technology |
+| --- | --- |
+| Desktop shell | Tauri 2 |
+| Interface | Vue 3, TypeScript, Tailwind CSS, shadcn-vue |
+| Core | Rust, Tokio |
+| Storage | SQLite, system keychain |
+| Remote transport | SSH over Tailscale |
 
-Tauri 2, Rust, Vue 3, Tailwind and shadcn-vue.
+The Rust core starts each CLI, translates its native protocol into a common set of events, and streams them to the interface. The agents keep their own reasoning loops, tools and authentication. casper does not proxy model traffic or require an account.
 
-The ghost is Wisp.
+| Agent | Protocol |
+| --- | --- |
+| Claude Code | `stream-json` over stdio |
+| OpenCode | HTTP and server-sent events |
+| Antigravity | Agent Client Protocol over stdio |
+
+## Security
+
+- Threads and settings are stored locally.
+- Integration credentials are kept in the system keychain and are not passed to agents.
+- Integration actions that modify data require approval, enforced by casper.
+- The integration server listens on the loopback interface only, with a separate access token for each thread.
+
+## Roadmap
+
+| Phase | Scope | Status |
+| --- | --- | --- |
+| 1 | Desktop application with local Claude Code threads | Next |
+| 2 | OpenCode, Antigravity and model handoff | Planned |
+| 3 | Remote machines over SSH | Planned |
+| 4 | Integrations, starting with Backrest and Immich | Planned |
+| 5 | Live preview for web, Android and desktop applications | Planned |
+
+macOS is the first supported platform, followed by Linux.
