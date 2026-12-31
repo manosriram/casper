@@ -1,4 +1,6 @@
 //! casper: startup, the window, menus, shortcuts and quitting.
+#[allow(dead_code, reason = "the chat uses it next")]
+mod mentions;
 mod prefs;
 mod state;
 #[cfg(test)]
