@@ -356,10 +356,15 @@ impl State {
         };
         let first = helpers.first().map_or("", |h| &h.0);
         format!(
-            "These agents can do jobs for you:\n{}\nTo give one a job, end your reply with this, once for each job:\n\
-            <ask to=\"{first}\">what to do, with all it needs to know</ask>\n\
+            "These agents can do jobs for you:\n{}\nTo give jobs, end your reply with one of these for each job:\n\
+            <ask to=\"{first}\">A title of a few words\nwhat to do, with all it needs to know</ask>\n\
+            <ask to=\"{first}\">Another title\nanother job</ask>\n\
+            Each job gets an agent of its own, also when they go to the same name. So split what the user wants into separate \
+            jobs: two questions are two jobs, never one job with a list. \"Check A and then B\" is two jobs as well. Only keep \
+            things together if they change the same files, and only leave a job for the next round if it can't be written \
+            without another one's result. Ask for what the user wants, and nothing on top.\n\
             When your turn ends, casper starts the jobs side by side, keeps track of them however long they take, and then \
-            sends you all the results. A job that needs another one's result has to wait for the next round.",
+            sends you all the results.",
             helpers.iter().map(line).collect::<Vec<_>>().join("\n")
         )
     }
@@ -1304,7 +1309,7 @@ fn lead(text: &str, how: &str) -> String {
 /// A job, for the agent that does it.
 fn brief(name: &str, machine: &str, task: &str, asked: bool) -> String {
     let job = if asked {
-        "The agent in the conversation above gave you the job below".into()
+        "Do only the job below, as others do the rest. The agent in the conversation above gave it to you".into()
     } else {
         format!("Do the part of the message below that's for @{name}. The agent in the conversation above sees to the rest")
     };

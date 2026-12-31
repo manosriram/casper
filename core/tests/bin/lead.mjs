@@ -9,6 +9,7 @@ export function lead(text) {
   if (rules.includes("yours to see through")) {
     if (message.startsWith("quietly")) return "I have no part here.";
     if (message.startsWith("wrongly")) return `Asking.\n${ask("nobody")}`;
+    if (message.startsWith("split")) return `Asking.\n${[1, 2].map((n) => `<ask to="${names[0]}">Part ${n}\ndo it</ask>`).join("\n")}`;
     left = message.startsWith("in order") ? names.splice(1) : [];
     return `Asking.\n${names.map(ask).join("\n")}`;
   }

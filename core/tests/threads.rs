@@ -375,10 +375,20 @@ async fn an_agent_gives_jobs_and_answers_with_the_results() {
         assert_eq!(said(id)[2..4], ["Asking.", "Next."]);
         assert!(said(id)[4].contains("<result from=\"neon\">"));
 
+        // Two jobs for the same one are two agents.
+        c.m.send(id, "split @glm", two()[..1].to_vec()).await.unwrap();
+        c.until(id, Status::Idle).await;
+        let parts = c.m.threads().unwrap().into_iter().filter(|t| t.thread.parent == Some(id));
+        let mut parts: Vec<_> = parts.map(|t| t.thread.title).filter(|t| t.starts_with("Part")).collect();
+        parts.sort();
+        assert_eq!(parts, ["Part 1", "Part 2"]);
+        let both = said(id).pop().unwrap();
+        assert!(both.contains("The job: Part 1") && both.contains("The job: Part 2"));
+
         // One that does nothing doesn't keep the others from being asked.
         c.m.send(id, "quietly @glm", two()[..1].to_vec()).await.unwrap();
         c.until(id, Status::Idle).await;
-        assert_eq!(jobs(id)[4..], ["quietly @glm"]);
+        assert_eq!(jobs(id)[6..], ["quietly @glm"]);
         assert!(said(id).last().unwrap().starts_with("Results: quietly @glm"));
 
         // A name that isn't there fails, and that's a result too.
