@@ -2,13 +2,13 @@
 
 use crate::agent::{Info, Provider, own_session};
 use crate::store::Machine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MachineStatus {
     #[serde(flatten)]
     pub machine: Machine,

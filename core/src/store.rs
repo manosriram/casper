@@ -2,7 +2,7 @@
 
 use crate::agent::Provider;
 use rusqlite::{Connection, OptionalExtension, Result, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 
@@ -14,7 +14,7 @@ pub struct IntegrationRow {
     pub user: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Machine {
     pub id: i64,
     pub name: String,

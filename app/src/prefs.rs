@@ -1,0 +1,51 @@
+//! Preferences, and the last known machines, in one JSON file.
+use casper_core::machines::MachineStatus;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    Light,
+    Dark,
+    #[default]
+    System,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Density {
+    #[default]
+    Compact,
+    Comfortable,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub theme: Theme,
+    pub density: Density,
+    /// Whether the sidebar is visible.
+    pub sidebar: bool,
+    /// Asking the machines takes seconds, so their last answer shows until there's a new one.
+    pub machines: Vec<MachineStatus>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { theme: Theme::default(), density: Density::default(), sidebar: true, machines: vec![] }
+    }
+}
+
+impl Prefs {
+    pub fn load(file: &Path) -> Self {
+        std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Replaces the file in one step, so a crash can't leave half of it.
+    pub fn save(&self, file: &Path) -> std::io::Result<()> {
+        let new = file.with_extension("json.new");
+        std::fs::write(&new, serde_json::to_vec(self)?)?;
+        std::fs::rename(new, file)
+    }
+}

@@ -6,8 +6,8 @@ dev: node_modules ## Run the app with live reload
 build: node_modules ## Build casper.app
 	pnpm tauri build --bundles app
 
-test: ## Run the backend tests against the fake CLIs
-	cargo test -p casper-core
+test: ## Run the tests against the fake CLIs
+	cargo test -p casper-core -p casper-app
 
 check: node_modules ## Type-check the UI and lint the backend
 	pnpm vue-tsc --noEmit

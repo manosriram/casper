@@ -50,7 +50,7 @@ pub enum Provider {
     Antigravity,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,
     pub name: String,
@@ -59,10 +59,10 @@ pub struct Model {
 }
 
 /// What's known about a CLI on this machine.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Info {
     pub id: Provider,
-    pub name: &'static str,
+    pub name: String,
     pub path: Option<PathBuf>,
     pub version: Option<String>,
     pub models: Vec<Model>,
@@ -254,7 +254,7 @@ impl Provider {
             return self.probe(path).await;
         }
         let mut info =
-            Info { id: self, name: self.name(), path: None, version: None, models: vec![], problem: None };
+            Info { id: self, name: self.name().into(), path: None, version: None, models: vec![], problem: None };
         let find_script = format!(
             r#"export PATH="$PATH:$HOME/.local/bin:$HOME/.claude/bin:$HOME/.opencode/bin:$HOME/.agy/bin:/opt/homebrew/bin:/usr/local/bin"; command -v {}"#,
             self.bin()
@@ -361,7 +361,7 @@ impl Provider {
     /// Asks the CLI for its version and models. Takes a few seconds.
     pub async fn probe(self, path: &str) -> Info {
         let mut info =
-            Info { id: self, name: self.name(), path: self.find(path), version: None, models: vec![], problem: None };
+            Info { id: self, name: self.name().into(), path: self.find(path), version: None, models: vec![], problem: None };
         if info.path.is_none() {
             info.problem = Some("Not installed".into());
             return info;
