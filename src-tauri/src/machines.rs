@@ -71,9 +71,24 @@ pub fn ssh_base_args(m: &Machine) -> Vec<String> {
 
 /// Builds an `ssh` `Command` that executes `remote_cmd` on `m`.
 pub fn ssh_command(m: &Machine, path: &str, remote_cmd: &str) -> Command {
+    ssh_command_with_tunnel(m, path, remote_cmd, None)
+}
+
+/// Builds an `ssh` `Command`, optionally forwarding a loopback port (`-R 127.0.0.1:p:127.0.0.1:p`) for the MCP server.
+pub fn ssh_command_with_tunnel(m: &Machine, path: &str, remote_cmd: &str, reverse_port: Option<u16>) -> Command {
     let mut cmd = Command::new(find_ssh(path));
-    cmd.env("PATH", path)
-        .args(ssh_base_args(m))
+    cmd.env("PATH", path);
+    let mut base = ssh_base_args(m);
+    if let Some(p) = reverse_port {
+        // Insert `-R` before the final target argument.
+        let target = base.pop();
+        base.push("-R".into());
+        base.push(format!("127.0.0.1:{p}:127.0.0.1:{p}"));
+        if let Some(t) = target {
+            base.push(t);
+        }
+    }
+    cmd.args(base)
         .arg(remote_cmd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

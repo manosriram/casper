@@ -2,11 +2,13 @@ mod acp;
 pub mod agent;
 mod claude;
 pub mod machines;
+pub mod mcp;
 pub mod store;
 pub mod threads;
 
 use agent::{Info, Provider};
 use machines::MachineStatus;
+use mcp::IntegrationInfo;
 use store::Machine;
 use std::sync::Arc;
 use std::time::Duration;
@@ -137,6 +139,28 @@ async fn install_cli(app: App<'_>, machine_id: i64, provider: Provider) -> Resul
     app.install_cli(machine_id, provider).await
 }
 
+#[tauri::command]
+async fn list_integrations(app: App<'_>) -> Result<Vec<IntegrationInfo>, String> {
+    app.integrations()
+}
+
+#[tauri::command]
+async fn save_integration(
+    app: App<'_>,
+    id: String,
+    enabled: bool,
+    url: String,
+    user: String,
+    secret: Option<String>,
+) -> Result<IntegrationInfo, String> {
+    app.save_integration(&id, enabled, &url, &user, secret).await
+}
+
+#[tauri::command]
+async fn test_integration(app: App<'_>, id: String) -> Result<String, String> {
+    app.test_integration(&id).await
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -153,6 +177,7 @@ pub fn run() {
             );
             app.manage(manager.clone());
             tauri::async_runtime::spawn(async move {
+                let _ = manager.start_mcp().await;
                 manager.path().await; // ready before the first message
                 loop {
                     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -180,7 +205,10 @@ pub fn run() {
             add_machine,
             update_machine,
             delete_machine,
-            install_cli
+            install_cli,
+            list_integrations,
+            save_integration,
+            test_integration
         ])
         .build(tauri::generate_context!())
         .expect("casper couldn't start")

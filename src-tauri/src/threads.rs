@@ -2,6 +2,7 @@
 
 use crate::agent::{Agent, Event, Info, Provider, SESSION_LOST, own_session};
 use crate::machines::{self, MachineStatus};
+use crate::mcp::{self, IntegrationConfig, IntegrationInfo, McpServer};
 use crate::store::{Item, Machine, Store, Thread};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -103,6 +104,7 @@ pub struct Manager {
     state: Mutex<State>,
     on_status: OnStatus,
     path: OnceCell<String>,
+    mcp: OnceCell<McpServer>,
 }
 
 fn err(e: impl ToString) -> String {
@@ -266,7 +268,95 @@ impl Manager {
     /// `path` is where to look for the CLIs. Without it, that's the login shell's `PATH`.
     pub fn new(store: Store, path: Option<String>, on_status: OnStatus) -> Arc<Self> {
         let state = State { store, live: HashMap::new(), open: None, generation: 0, next: HashMap::new(), ready: vec![] };
-        Arc::new(Self { state: Mutex::new(state), on_status, path: OnceCell::new_with(path) })
+        Arc::new(Self { state: Mutex::new(state), on_status, path: OnceCell::new_with(path), mcp: OnceCell::new() })
+    }
+
+    pub async fn start_mcp(&self) -> Res<McpServer> {
+        self.mcp
+            .get_or_try_init(|| async {
+                let rows = self.lock().store.integrations().map_err(err)?;
+                let mut initial = HashMap::new();
+                for (id, _, _) in mcp::known_integrations() {
+                    let row = rows.iter().find(|r| r.id == id);
+                    let secret = mcp::get_secret(id);
+                    initial.insert(
+                        id.to_string(),
+                        IntegrationConfig {
+                            enabled: row.is_some_and(|r| r.enabled),
+                            url: row.map(|r| r.url.clone()).unwrap_or_default(),
+                            user: row.map(|r| r.user.clone()).unwrap_or_default(),
+                            secret,
+                        },
+                    );
+                }
+                McpServer::start(initial).await
+            })
+            .await
+            .cloned()
+    }
+
+    pub fn integrations(&self) -> Res<Vec<IntegrationInfo>> {
+        let rows = self.lock().store.integrations().map_err(err)?;
+        Ok(mcp::known_integrations()
+            .into_iter()
+            .map(|(id, name, description)| {
+                let row = rows.iter().find(|r| r.id == id);
+                IntegrationInfo {
+                    id: id.into(),
+                    name: name.into(),
+                    description: description.into(),
+                    enabled: row.is_some_and(|r| r.enabled),
+                    url: row.map(|r| r.url.clone()).unwrap_or_default(),
+                    user: row.map(|r| r.user.clone()).unwrap_or_default(),
+                    has_secret: mcp::get_secret(id).is_some(),
+                }
+            })
+            .collect())
+    }
+
+    pub async fn save_integration(
+        &self,
+        id: &str,
+        enabled: bool,
+        url: &str,
+        user: &str,
+        secret: Option<String>,
+    ) -> Res<IntegrationInfo> {
+        if !mcp::known_integrations().iter().any(|(k, _, _)| *k == id) {
+            return Err(format!("Unknown integration: {id}"));
+        }
+        let url = url.trim().trim_end_matches('/');
+        let user = user.trim();
+        self.lock().store.save_integration(id, enabled, url, user).map_err(err)?;
+        let stored_secret = match secret {
+            Some(s) => {
+                let trimmed = s.trim();
+                mcp::set_secret(id, trimmed)?;
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            None => mcp::get_secret(id),
+        };
+        if let Ok(srv) = self.start_mcp().await {
+            srv.set_config(
+                id,
+                IntegrationConfig { enabled, url: url.into(), user: user.into(), secret: stored_secret.clone() },
+            );
+        }
+        let (_, name, description) = mcp::known_integrations().into_iter().find(|(k, _, _)| *k == id).unwrap();
+        Ok(IntegrationInfo {
+            id: id.into(),
+            name: name.into(),
+            description: description.into(),
+            enabled,
+            url: url.into(),
+            user: user.into(),
+            has_secret: stored_secret.is_some(),
+        })
+    }
+
+    pub async fn test_integration(&self, id: &str) -> Res<String> {
+        let srv = self.start_mcp().await?;
+        srv.test(id).await
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -733,9 +823,15 @@ impl Manager {
         }
         let name = t.provider.name();
         let (args, agent) = t.provider.agent(&t.folder, &t.model, t.session.as_deref());
+        let mcp_conn = self
+            .mcp
+            .get()
+            .filter(|m| m.has_enabled())
+            .map(|m| (m.url(), m.token.clone(), m.port));
+        let mcp_ref = mcp_conn.as_ref().map(|(u, tok, p)| (u.as_str(), tok.as_str(), *p));
         let mut child = t
             .provider
-            .command_on(&machine, path, &t.folder, &args)?
+            .command_on(&machine, path, &t.folder, &args, mcp_ref)?
             .spawn()
             .map_err(|e| format!("Couldn't start {name}: {e}"))?;
         let (Some(mut stdin), Some(stdout), Some(mut stderr), Some(pid)) =

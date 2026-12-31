@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { getVersion } from "@tauri-apps/api/app";
 import { Check, LoaderCircle, PanelLeftOpen, Plus, RefreshCw, Trash2 } from "@lucide/vue";
-import { computed, reactive, ref, useTemplateRef } from "vue";
+import { computed, reactive, ref, useTemplateRef, watch } from "vue";
 import logo from "../../designs/logo.svg";
 import {
   addMachine,
@@ -12,11 +12,15 @@ import {
   choices,
   deleteMachine,
   installCli,
+  integrations,
+  loadIntegrations,
   localMachine,
   machines,
   providers,
+  saveIntegration,
   settings,
   short,
+  testIntegration,
   updateMachine,
   type MachineIconName,
   type MachineStatus,
@@ -185,6 +189,63 @@ async function saveMachine() {
     saving.value = false;
   }
 }
+
+// ---- Integrations ----
+const intDrafts = reactive<Record<string, { enabled: boolean; url: string; user: string; secret: string }>>({});
+const intStatus = reactive<Record<string, { ok?: string; err?: string; busy?: boolean }>>({});
+
+function syncIntegrations() {
+  for (const item of integrations.value) {
+    intDrafts[item.id] = {
+      enabled: item.enabled,
+      url: item.url,
+      user: item.user,
+      secret: "",
+    };
+  }
+}
+
+watch(
+  settings,
+  async (tab) => {
+    if (tab === "integrations") {
+      await loadIntegrations().catch((e) => (problem.value = String(e)));
+      syncIntegrations();
+    }
+  },
+  { immediate: true },
+);
+
+async function doSaveIntegration(id: string) {
+  const d = intDrafts[id];
+  if (!d) return;
+  intStatus[id] = { busy: true };
+  try {
+    await saveIntegration({
+      id,
+      enabled: d.enabled,
+      url: d.url,
+      user: d.user,
+      secret: d.secret.trim() ? d.secret.trim() : undefined,
+    });
+    d.secret = "";
+    intStatus[id] = { ok: "Saved." };
+  } catch (e) {
+    intStatus[id] = { err: String(e) };
+  }
+}
+
+async function doTestIntegration(id: string) {
+  await doSaveIntegration(id);
+  if (intStatus[id]?.err) return;
+  intStatus[id] = { busy: true };
+  try {
+    const msg = await testIntegration(id);
+    intStatus[id] = { ok: msg };
+  } catch (e) {
+    intStatus[id] = { err: String(e) };
+  }
+}
 </script>
 
 <template>
@@ -319,6 +380,70 @@ async function saveMachine() {
               :checked="!prefs.off.includes(p.id)"
               @change="toggle(p.id, ($event.target as HTMLInputElement).checked)"
             />
+          </div>
+        </template>
+
+        <template v-else-if="settings === 'integrations'">
+          <p class="pb-3 text-xs text-muted-foreground">
+            casper runs a local loopback MCP server shared by all CLIs (and tunneled over SSH to remote machines). Keys stay in your Keychain.
+          </p>
+          <div v-for="item in integrations" :key="item.id" class="border-t py-4">
+            <div class="flex items-start justify-between gap-3">
+              <div class="min-w-0 flex-1">
+                <h3 class="text-sm">{{ item.name }}</h3>
+                <p class="mt-0.5 text-xs text-muted-foreground">{{ item.description }}</p>
+              </div>
+              <input
+                v-if="intDrafts[item.id]"
+                v-model="intDrafts[item.id].enabled"
+                type="checkbox"
+                class="switch mt-0.5"
+                :aria-label="`Enable ${item.name}`"
+                @change="doSaveIntegration(item.id)"
+              />
+            </div>
+            <div v-if="intDrafts[item.id]" class="mt-3 grid gap-2.5 sm:grid-cols-2">
+              <label class="flex flex-col gap-1 text-xs text-muted-foreground sm:col-span-2">
+                Address
+                <input
+                  v-model="intDrafts[item.id].url"
+                  :placeholder="item.id === 'backrest' ? 'http://100.x.y.z:9898' : 'http://100.x.y.z:2283'"
+                  spellcheck="false"
+                  class="h-8 rounded-md px-3 font-mono text-xs text-foreground inset-ring inset-ring-input focus:inset-ring-faint"
+                />
+              </label>
+              <label v-if="item.id === 'backrest'" class="flex flex-col gap-1 text-xs text-muted-foreground">
+                Username (optional)
+                <input
+                  v-model="intDrafts[item.id].user"
+                  placeholder="admin"
+                  spellcheck="false"
+                  class="h-8 rounded-md px-3 font-mono text-xs text-foreground inset-ring inset-ring-input focus:inset-ring-faint"
+                />
+              </label>
+              <label
+                class="flex flex-col gap-1 text-xs text-muted-foreground"
+                :class="item.id === 'immich' ? 'sm:col-span-2' : ''"
+              >
+                {{ item.id === "backrest" ? "Password (optional)" : "API key" }}
+                <input
+                  v-model="intDrafts[item.id].secret"
+                  type="password"
+                  :placeholder="item.has_secret ? 'Saved in Keychain — leave blank to keep' : 'Enter secret'"
+                  spellcheck="false"
+                  class="h-8 rounded-md px-3 font-mono text-xs text-foreground inset-ring inset-ring-input focus:inset-ring-faint"
+                />
+              </label>
+            </div>
+            <div class="mt-3 flex items-center gap-2">
+              <Button size="sm" variant="outline" :disabled="intStatus[item.id]?.busy" @click="doSaveIntegration(item.id)">Save</Button>
+              <Button size="sm" variant="ghost" :disabled="intStatus[item.id]?.busy" @click="doTestIntegration(item.id)">
+                <LoaderCircle v-if="intStatus[item.id]?.busy" class="size-3.5 animate-spin" />
+                Test connection
+              </Button>
+              <span v-if="intStatus[item.id]?.ok" class="text-xs text-ok">{{ intStatus[item.id]?.ok }}</span>
+              <span v-else-if="intStatus[item.id]?.err" class="text-xs text-destructive">{{ intStatus[item.id]?.err }}</span>
+            </div>
           </div>
         </template>
 

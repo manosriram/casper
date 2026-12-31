@@ -77,19 +77,41 @@ const OPENCODE_CONFIG: &str = r#"{"permission":{"*":"ask","read":{"*":"allow","*
 /// workspace without asking, and the only thing that changes that is a rule in this folder's `settings.json`.
 const ANTIGRAVITY_DATA: &str = "casper";
 
-fn antigravity_asks() -> Result<(), String> {
+fn opencode_config(mcp: Option<(&str, &str)>) -> String {
+    let Some((url, token)) = mcp else {
+        return OPENCODE_CONFIG.to_string();
+    };
+    let mut v: Value = serde_json::from_str(OPENCODE_CONFIG).unwrap_or_else(|_| json!({}));
+    v["mcp"] = json!({
+        "casper": {
+            "type": "remote",
+            "url": url,
+            "headers": { "Authorization": format!("Bearer {token}") }
+        }
+    });
+    v.to_string()
+}
+
+fn antigravity_asks(mcp: Option<(&str, &str)>) -> Result<(), String> {
     let dir = std::env::home_dir().ok_or("There's no home folder.")?.join(".gemini").join(ANTIGRAVITY_DATA);
     let file = dir.join("settings.json");
     let mut settings: Value =
         std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or(json!({}));
     let permissions = json!({ "ask": ["write_file(*)"] });
-    if settings["permissions"] == permissions {
-        return Ok(());
-    }
     settings["permissions"] = permissions;
+    if let Some((url, token)) = mcp {
+        settings["mcpServers"] = json!({
+            "casper": {
+                "httpUrl": url,
+                "headers": { "Authorization": format!("Bearer {token}") }
+            }
+        });
+    } else if let Some(obj) = settings.as_object_mut() {
+        obj.remove("mcpServers");
+    }
     std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::write(&file, settings.to_string()))
-        .map_err(|e| format!("Couldn't make Antigravity ask before edits: {e}"))
+        .map_err(|e| format!("Couldn't configure Antigravity: {e}"))
 }
 
 impl Provider {
@@ -146,7 +168,7 @@ impl Provider {
         match self {
             Self::Claude => {}
             Self::OpenCode => drop(cmd.env("OPENCODE_CONFIG_CONTENT", OPENCODE_CONFIG)),
-            Self::Antigravity => antigravity_asks()?,
+            Self::Antigravity => antigravity_asks(None)?,
         }
         own_session(&mut cmd);
         Ok(cmd)
@@ -164,26 +186,66 @@ impl Provider {
         }
     }
 
-    /// The CLI, ready to run on `machine` inside `folder` with `args`.
-    pub fn command_on(self, machine: &Machine, path: &str, folder: &str, args: &[String]) -> Result<Command, String> {
+    /// The CLI, ready to run on `machine` inside `folder` with `args`, optionally connected to casper's loopback MCP server.
+    pub fn command_on(
+        self,
+        machine: &Machine,
+        path: &str,
+        folder: &str,
+        args: &[String],
+        mcp: Option<(&str, &str, u16)>,
+    ) -> Result<Command, String> {
+        let mut full_args = args.to_vec();
+        let mcp_pair = mcp.map(|(u, t, _)| (u, t));
+        if self == Self::Claude
+            && let Some((url, token)) = mcp_pair
+        {
+            let cfg = json!({
+                "mcpServers": {
+                    "casper": {
+                        "type": "http",
+                        "url": url,
+                        "headers": { "Authorization": format!("Bearer {token}") }
+                    }
+                }
+            });
+            full_args.push("--mcp-config".into());
+            full_args.push(cfg.to_string());
+        }
         if machine.is_local {
             let mut cmd = self.command(path)?;
-            cmd.args(args).current_dir(folder);
+            match self {
+                Self::Claude => {}
+                Self::OpenCode => drop(cmd.env("OPENCODE_CONFIG_CONTENT", opencode_config(mcp_pair))),
+                Self::Antigravity => antigravity_asks(mcp_pair)?,
+            }
+            cmd.args(&full_args).current_dir(folder);
             return Ok(cmd);
         }
+        let oc_cfg = opencode_config(mcp_pair);
         let mut env: Vec<(&str, &str)> = vec![];
         let mut pre = String::new();
         match self {
             Self::Claude => {}
-            Self::OpenCode => env.push(("OPENCODE_CONFIG_CONTENT", OPENCODE_CONFIG)),
+            Self::OpenCode => env.push(("OPENCODE_CONFIG_CONTENT", &oc_cfg)),
             Self::Antigravity => {
+                let mut settings = json!({ "permissions": { "ask": ["write_file(*)"] } });
+                if let Some((url, token)) = mcp_pair {
+                    settings["mcpServers"] = json!({
+                        "casper": {
+                            "httpUrl": url,
+                            "headers": { "Authorization": format!("Bearer {token}") }
+                        }
+                    });
+                }
                 pre = format!(
-                    r#"mkdir -p "$HOME/.gemini/{ANTIGRAVITY_DATA}"; [ -f "$HOME/.gemini/{ANTIGRAVITY_DATA}/settings.json" ] || printf '%s' '{{"permissions":{{"ask":["write_file(*)"]}}}}' > "$HOME/.gemini/{ANTIGRAVITY_DATA}/settings.json"; "#
+                    r#"mkdir -p "$HOME/.gemini/{ANTIGRAVITY_DATA}"; printf '%s' {} > "$HOME/.gemini/{ANTIGRAVITY_DATA}/settings.json"; "#,
+                    machines::shell_quote(&settings.to_string())
                 );
             }
         }
-        let script = format!("{pre}{}", machines::remote_exec_script(Some(folder), &env, self.bin(), args));
-        Ok(machines::ssh_command(machine, path, &script))
+        let script = format!("{pre}{}", machines::remote_exec_script(Some(folder), &env, self.bin(), &full_args));
+        Ok(machines::ssh_command_with_tunnel(machine, path, &script, mcp.map(|(_, _, p)| p)))
     }
 
     /// Asks the CLI on `machine` for its version and models.

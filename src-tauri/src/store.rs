@@ -7,6 +7,14 @@ use serde_json::Value;
 use std::path::Path;
 
 #[derive(Clone, Debug, Serialize)]
+pub struct IntegrationRow {
+    pub id: String,
+    pub enabled: bool,
+    pub url: String,
+    pub user: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct Machine {
     pub id: i64,
     pub name: String,
@@ -45,7 +53,7 @@ pub struct Item {
 pub struct Store(Connection);
 
 /// One step per database version. Never change a step that has shipped; add another.
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 4] = [
     "
     CREATE TABLE threads (
         id INTEGER PRIMARY KEY,
@@ -76,6 +84,12 @@ const MIGRATIONS: [&str; 3] = [
         last_seen INTEGER
     );
     ALTER TABLE threads ADD COLUMN machine_id INTEGER NOT NULL DEFAULT 1;",
+    "CREATE TABLE integrations (
+        id TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        url TEXT NOT NULL DEFAULT '',
+        user TEXT NOT NULL DEFAULT ''
+    );",
 ];
 
 const COLUMNS: &str = "id, title, folder, model, session, provider, parent, machine_id";
@@ -164,6 +178,42 @@ impl Store {
         } else {
             self.0.execute("UPDATE machines SET last_seen = ?2 WHERE id = ?1", params![id, ts])?;
         }
+        Ok(())
+    }
+
+    pub fn integrations(&self) -> Result<Vec<IntegrationRow>> {
+        self.0
+            .prepare("SELECT id, enabled, url, user FROM integrations ORDER BY id")?
+            .query_map([], |r| {
+                Ok(IntegrationRow {
+                    id: r.get(0)?,
+                    enabled: r.get::<_, i64>(1)? != 0,
+                    url: r.get(2)?,
+                    user: r.get(3)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn integration(&self, id: &str) -> Result<Option<IntegrationRow>> {
+        self.0
+            .query_row("SELECT id, enabled, url, user FROM integrations WHERE id = ?1", [id], |r| {
+                Ok(IntegrationRow {
+                    id: r.get(0)?,
+                    enabled: r.get::<_, i64>(1)? != 0,
+                    url: r.get(2)?,
+                    user: r.get(3)?,
+                })
+            })
+            .optional()
+    }
+
+    pub fn save_integration(&self, id: &str, enabled: bool, url: &str, user: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO integrations (id, enabled, url, user) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, url = excluded.url, user = excluded.user",
+            params![id, i64::from(enabled), url, user],
+        )?;
         Ok(())
     }
 

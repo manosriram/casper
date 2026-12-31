@@ -73,7 +73,7 @@ function subtitle(t: Thread) {
       <button :class="item" @click="settings = null"><ArrowLeft class="size-4" />Threads</button>
       <nav class="mt-2" aria-label="Settings">
         <button
-          v-for="tab in ['appearance', 'general', 'machines', 'providers', 'about'] as const"
+          v-for="tab in ['appearance', 'general', 'machines', 'providers', 'integrations', 'about'] as const"
           :key="tab"
           :class="item"
           class="capitalize"

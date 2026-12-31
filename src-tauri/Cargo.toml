@@ -11,11 +11,13 @@ crate-type = ["rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+base64 = "0.22"
 libc = "0.2.192"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
 similar = "3.3.0"
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
-tokio = { version = "1.55.1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "macros"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "macros", "net"] }

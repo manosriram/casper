@@ -578,6 +578,76 @@ async fn remote_machine_probe_run_and_resume() {
 }
 
 #[tokio::test]
+async fn mcp_server_auth_and_backrest_tool() {
+    use casper_lib::mcp::{IntegrationConfig, McpServer};
+    use std::collections::HashMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Spin up a tiny mock Backrest HTTP server.
+    let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let body = r#"{"planSummaries":[{"id":"homelab","backupsSuccessLast30days":29,"backupsFailed30days":0,"recentBackups":{"timestampMs":[1735600000000],"status":["STATUS_SUCCESS"]}}]}"#;
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        while let Ok((mut s, _)) = mock.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut cfg = HashMap::new();
+    cfg.insert(
+        "backrest".into(),
+        IntegrationConfig {
+            enabled: true,
+            url: format!("http://127.0.0.1:{mock_port}"),
+            user: String::new(),
+            secret: None,
+        },
+    );
+    let srv = McpServer::start(cfg).await.unwrap();
+    let client = reqwest::Client::new();
+
+    // Missing token is rejected with 401.
+    let unauth = client
+        .post(srv.url())
+        .json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    // tools/list returns `backups`.
+    let listed: serde_json::Value = client
+        .post(srv.url())
+        .header("Authorization", format!("Bearer {}", srv.token))
+        .json(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["result"]["tools"][0]["name"], "backups");
+
+    // tools/call runs Backrest summary report.
+    let called: serde_json::Value = client
+        .post(srv.url())
+        .header("Authorization", format!("Bearer {}", srv.token))
+        .json(&serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"backups","arguments":{}}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let text = called["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("homelab") && text.contains("29 worked"), "{text}");
+}
+
+#[tokio::test]
 #[ignore]
 async fn real_claude() {
     real(Provider::Claude, "haiku").await;

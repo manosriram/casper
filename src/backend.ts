@@ -25,6 +25,15 @@ export type MachineStatus = Machine & {
   providers: ProviderInfo[];
   error: string | null;
 };
+export type IntegrationInfo = {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  url: string;
+  user: string;
+  has_secret: boolean;
+};
 export type Thread = {
   id: number;
   title: string;
@@ -85,7 +94,32 @@ export const current = ref<number | null>(null);
 export const thread = computed(() => threads.value.find((t) => t.id === current.value));
 export const items = ref<Item[]>([]);
 /** The open page of Settings, if any. */
-export const settings = ref<"appearance" | "general" | "machines" | "providers" | "about" | null>(null);
+export const settings = ref<"appearance" | "general" | "machines" | "providers" | "integrations" | "about" | null>(null);
+
+export const integrations = ref<IntegrationInfo[]>([]);
+export async function loadIntegrations() {
+  integrations.value = await invoke<IntegrationInfo[]>("list_integrations");
+}
+export async function saveIntegration(input: {
+  id: string;
+  enabled: boolean;
+  url: string;
+  user: string;
+  secret?: string;
+}) {
+  const updated = await invoke<IntegrationInfo>("save_integration", {
+    id: input.id,
+    enabled: input.enabled,
+    url: input.url,
+    user: input.user,
+    secret: input.secret ?? null,
+  });
+  const i = integrations.value.findIndex((x) => x.id === updated.id);
+  if (i >= 0) integrations.value[i] = updated;
+  else integrations.value.push(updated);
+  return updated;
+}
+export const testIntegration = (id: string) => invoke<string>("test_integration", { id });
 
 export const machines = ref<MachineStatus[]>(stored("machines", []));
 export const checkingMachines = ref(false);
