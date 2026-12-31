@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 10 500 500" role="img" aria-label="Wisp the ghost">
+  <defs>
+    <linearGradient id="g-body" gradientUnits="userSpaceOnUse" x1="372" y1="80" x2="98" y2="430"><stop offset="0" stop-color="#ffffff"/><stop offset=".48" stop-color="#fbfaff"/><stop offset=".74" stop-color="#dcdcff"/><stop offset="1" stop-color="#a9b2ff"/></linearGradient></defs><path d="M316 58C402 55 462 120 458 206C455 270 420 320 370 354C334 379 300 388 275 416C259 434 256 458 236 465C217 471 204 457 207 437C210 416 205 405 189 409C165 416 154 443 128 446C105 448 95 430 107 412C119 394 118 382 101 381C81 380 66 392 47 384C29 376 30 356 48 347C120 312 160 262 181 186C201 112 246 61 316 58Z" fill="url(#g-body)" stroke="#8088dc" stroke-width="16" stroke-linejoin="round" paint-order="stroke"/>
+  <g fill="#1f2040"><ellipse cx="300" cy="200" rx="25" ry="34"/><ellipse cx="392" cy="190" rx="25" ry="34"/></g>
+</svg>

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+src-tauri/target/
+.DS_Store
+
+# Planning docs and mockups stay local
+*.md
+!/README.md
+designs/*
+!designs/*.svg
+!designs/app-icon.png
