@@ -27,6 +27,8 @@ identifier = "com.manosriram.casper"
 category = "DeveloperTool"
 binaries = [{ path = "casper", main = true }]
 icons = ["assets/icon.icns", "assets/icon.png"]
+# No AppImage: appimagetool now refuses the AppRun cargo-packager 0.11.8 writes, as its mode is 0744.
+formats = ["app", "dmg", "deb"]
 
 [package.metadata.packager.macos]
 info-plist-path = "Info.plist"

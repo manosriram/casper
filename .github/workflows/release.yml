@@ -14,7 +14,7 @@ jobs:
       matrix:
         include:
           - os: [self-hosted, casper-mac] # our own Mac, Apple silicon. Only tags run here: never give it pull_request jobs, as the repo is public.
-          - os: ubuntu-22.04 # older glibc, so the .deb and .AppImage run on more distros
+          - os: ubuntu-22.04 # older glibc, so the .deb runs on more distros
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -24,12 +24,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libxkbcommon-x11-dev \
-            libwayland-dev libvulkan-dev libfontconfig-dev libx11-xcb-dev libssl-dev libfuse2
+            libwayland-dev libvulkan-dev libfontconfig-dev libx11-xcb-dev libssl-dev
 
+      # Not on our Mac: it builds with its own Rust and cargo-packager, and rust-cache's cleanup
+      # deletes what cargo didn't install from ~/.cargo/bin, rustup included.
       - uses: dtolnay/rust-toolchain@stable
+        if: runner.os == 'Linux'
       - uses: Swatinem/rust-cache@v2
-
+        if: runner.os == 'Linux'
       - run: cargo install cargo-packager --version 0.11.8 --locked
+        if: runner.os == 'Linux'
       - run: make package
 
       - uses: softprops/action-gh-release@v2
@@ -38,4 +42,3 @@ jobs:
           files: |
             target/release/*.dmg
             target/release/*.deb
-            target/release/*.AppImage

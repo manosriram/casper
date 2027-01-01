@@ -22,7 +22,7 @@ build: ## Build casper.app
 	cargo build --release -p casper
 	cargo packager --release -p casper -f app
 
-package: ## Build what this system installs: .app and .dmg, or .deb and .AppImage
+package: ## Build what this system installs: .app and .dmg, or .deb
 	cargo build --release -p casper
 	cargo packager --release -p casper
 
