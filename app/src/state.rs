@@ -50,6 +50,7 @@ impl Page {
 }
 
 /// What happened to `items`. Several changes can be in there by the time the first of them is heard of.
+#[derive(Clone, Copy)]
 pub enum Change {
     /// They're another thread's, or were just loaded.
     All,
@@ -130,6 +131,9 @@ impl State {
         let opener = Arc::downgrade(&core);
         tokio().spawn(async move {
             while let Some((id, tell)) = asked.recv().await {
+                if tell.is_closed() {
+                    continue;
+                }
                 let Some(opener) = opener.upgrade() else { break };
                 report(opener.open(id, Box::new(move |u| drop(tell.send(u)))));
             }
@@ -517,18 +521,32 @@ impl State {
             // Text comes in many small pieces. Everything that's waiting is drawn at once.
             let mut batch = vec![];
             while news.recv_many(&mut batch, usize::MAX).await > 0 {
-                let applied = this.update(cx, |this, cx| {
-                    for u in batch.drain(..) {
-                        this.apply(u, cx);
-                    }
-                    cx.notify();
-                });
+                let applied = this.update(cx, |this, cx| this.apply_batch(&mut batch, cx));
                 if applied.is_err() {
                     break;
                 }
                 cx.background_executor().timer(Duration::from_millis(8)).await;
             }
         }));
+    }
+
+    fn apply_batch(&mut self, batch: &mut Vec<Update>, cx: &mut Context<Self>) {
+        // Text deltas only affect the transcript. Rebuilding the sidebar and model picker
+        // for every token is unnecessary. Item completion still updates the whole window.
+        if batch.iter().any(|u| !matches!(u, Update::Text { .. })) {
+            cx.notify();
+        }
+        let mut updates = batch.drain(..).peekable();
+        while let Some(mut update) = updates.next() {
+            if let Update::Text { id, delta } = &mut update {
+                while let Some(Update::Text { delta: more, .. }) = updates
+                    .next_if(|next| matches!(next, Update::Text { id: other, .. } if other == id))
+                {
+                    delta.push_str(&more);
+                }
+            }
+            self.apply(update, cx);
+        }
     }
 
     fn apply(&mut self, u: Update, cx: &mut Context<Self>) {
@@ -697,6 +715,40 @@ pub fn base(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui_kit::test]
+    fn streaming_coalesces_adjacent_deltas_only(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!("casper-stream-{}", std::process::id()));
+        let state = cx.update(|cx| State::open(&dir, Some(String::new()), cx).unwrap());
+        let mut changes = cx.events::<Change, _>(&state);
+        let delta = |id, text: &str| Update::Text {
+            id,
+            delta: text.into(),
+        };
+        let item = |id| Item {
+            id,
+            kind: "text".into(),
+            open: true,
+            body: serde_json::json!({"text": ""}),
+        };
+        state.update(cx, |s, cx| {
+            s.items = vec![item(1), item(2)];
+            let mut batch = vec![
+                delta(1, "hé"),
+                delta(1, "llo"),
+                delta(2, "two"),
+                delta(1, "!"),
+            ];
+            s.apply_batch(&mut batch, cx);
+            assert_eq!(s.items[0].body["text"], "héllo!");
+            assert_eq!(s.items[1].body["text"], "two");
+        });
+        for index in [0, 1, 0] {
+            assert!(matches!(changes.try_recv(), Ok(Change::Item(i)) if i == index));
+        }
+        assert!(changes.try_recv().is_err());
+    }
 
     #[gpui_kit::test]
     fn dropping_a_query_stops_its_worker(cx: &mut gpui_kit::TestAppContext) {
