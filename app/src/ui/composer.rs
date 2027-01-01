@@ -56,6 +56,8 @@ pub struct Composer {
     folders: Option<(Entity<FolderPicker>, Subscription)>,
     /// What was sent before, last one first.
     past: Vec<String>,
+    /// The machine and folder that New Thread's are from.
+    place: (i64, String),
     /// Which of them shows, and how it reads there. Once it's changed, it's a draft like any other.
     shown: Option<(usize, SharedString)>,
     /// The draft that it replaced.
@@ -72,7 +74,11 @@ fn own(s: &State) -> Option<(Provider, String, i64)> {
     let usable = |provider, model: &str| all.iter().find(|c| c.is(provider, model));
     let chosen = s.model.as_ref().and_then(|m| usable(m.0, &m.1));
     let chosen = chosen.or_else(|| s.prefs.start.as_ref().and_then(|m| usable(m.0, &m.1)));
-    let last = || s.threads.first().and_then(|t| usable(t.thread.provider, &t.thread.model));
+    // A linked thread has the model that was mentioned, which isn't the one the user works with.
+    let last = || {
+        let own = s.threads.iter().find(|t| t.thread.parent.is_none());
+        own.and_then(|t| usable(t.thread.provider, &t.thread.model))
+    };
     let start = chosen.or_else(last).or(all.first())?;
     Some((start.provider, start.model.clone(), s.here()?))
 }
@@ -201,6 +207,11 @@ impl Composer {
                 this.input.update(cx, |i, cx| i.focus(window, cx));
             }
             this.hidden = hidden;
+            let s = state.read(cx);
+            if s.current.is_none() && this.thread.is_none() && s.place() != this.place {
+                (this.past, this.shown) = (vec![], None);
+                this.remember(cx);
+            }
             this.offer(window, cx);
         })
         .detach();
@@ -234,6 +245,7 @@ impl Composer {
             picker,
             folders: None,
             past: vec![],
+            place: Default::default(),
             shown: None,
             kept: String::new(),
         };
@@ -258,7 +270,7 @@ impl Composer {
         self.remember(cx);
         let hint = match self.thread {
             Some(_) => "Reply, or type @ for a model or machine",
-            None => "What should the agent do?",
+            None => "What should casper do?",
         };
         self.input.update(cx, |i, cx| {
             i.set_placeholder(hint, window, cx);
@@ -328,12 +340,14 @@ impl Composer {
         cx.notify();
     }
 
-    fn remember(&self, cx: &mut Context<Self>) {
-        let (thread, past) = (self.thread, self.state.read(cx).prompts(self.thread));
+    fn remember(&mut self, cx: &mut Context<Self>) {
+        let s = self.state.read(cx);
+        let (thread, place, past) = (self.thread, s.place(), s.prompts(self.thread));
+        self.place = place.clone();
         cx.spawn(async move |this, cx| {
             let past = past.await;
             this.update(cx, |this, _| match past {
-                Ok(past) if this.thread == thread => this.past = past,
+                Ok(past) if this.thread == thread && this.place == place => this.past = past,
                 Ok(_) => {}
                 Err(e) => eprintln!("casper: {e}"),
             })
@@ -626,7 +640,7 @@ impl Render for Composer {
         let list = self.typed.as_ref().map(|t| self.suggestions(t, cx));
         let (above, below) = if new { (None, list) } else { (list, None) };
         let message = div().id("message").test_support().px_1().pt_1();
-        let message = message.when(new, |d| d.min_h(px(88.)).pt_2()).child(input);
+        let message = message.when(new, |d| d.min_h(px(48.)).pt_2()).child(input);
         // Only here: the lists in the bar and below have keys of their own.
         let message = message
             .capture_action(cx.listener(|this, _: &MoveDown, window, cx| this.step(false, window, cx)))

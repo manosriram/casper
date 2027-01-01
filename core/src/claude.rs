@@ -40,7 +40,7 @@ impl Agent for Claude {
     }
 }
 
-pub fn args(model: &str, session: Option<&str>) -> Vec<String> {
+pub fn args(model: &str, session: Option<&str>, mcp: Option<(&str, &str)>) -> Vec<String> {
     let mut a: Vec<String> = [
         "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
         "--include-partial-messages", "--permission-prompt-tool", "stdio",
@@ -51,6 +51,13 @@ pub fn args(model: &str, session: Option<&str>) -> Vec<String> {
     .into();
     if let Some(s) = session {
         a.extend(["--resume".into(), s.into()]);
+    }
+    if let Some((url, token)) = mcp {
+        let server = json!({ "type": "http", "url": url, "headers": { "Authorization": format!("Bearer {token}") } });
+        a.extend(["--mcp-config".into(), json!({ "mcpServers": { "casper": server } }).to_string()]);
+        // casper wants an approval for these anyway. Claude can wait longer for one it asked for itself.
+        let ask = json!({ "permissions": { "ask": ["mcp__casper__swiggy_*"] } });
+        a.extend(["--settings".into(), ask.to_string()]);
     }
     a
 }

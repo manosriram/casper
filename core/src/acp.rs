@@ -36,6 +36,8 @@ pub struct Acp {
     folder: String,
     model: String,
     session: Option<String>,
+    /// The MCP servers its sessions get.
+    servers: Value,
     ready: bool,
     calls: HashMap<u64, Call>,
     last_call: u64,
@@ -51,12 +53,23 @@ pub struct Acp {
 }
 
 impl Acp {
-    pub fn new(provider: Provider, folder: &str, model: &str, session: Option<&str>) -> Self {
+    pub fn new(
+        provider: Provider,
+        folder: &str,
+        model: &str,
+        session: Option<&str>,
+        mcp: Option<(&str, &str)>,
+    ) -> Self {
+        let server = |(url, token): (&str, &str)| {
+            let auth = json!({ "name": "Authorization", "value": format!("Bearer {token}") });
+            json!({ "type": "http", "name": "casper", "url": url, "headers": [auth] })
+        };
         Self {
             provider,
             folder: folder.into(),
             model: model.into(),
             session: session.map(String::from),
+            servers: mcp.into_iter().map(server).collect(),
             ready: false,
             calls: HashMap::new(),
             last_call: 0,
@@ -76,7 +89,7 @@ impl Acp {
     }
 
     fn enter(&mut self, call: Call, method: &str) -> Vec<Value> {
-        let mut params = json!({ "cwd": self.folder, "mcpServers": [] });
+        let mut params = json!({ "cwd": self.folder, "mcpServers": self.servers });
         if call != Call::New {
             params["sessionId"] = json!(self.session);
         }

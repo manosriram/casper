@@ -3,7 +3,7 @@
 //! Every call runs on Tokio: some of the core's plain functions spawn tasks, and others block.
 use crate::mentions::Choice;
 use crate::prefs::Prefs;
-use casper_core::agent::{Provider, program};
+use casper_core::agent::{Info, Provider, program};
 use casper_core::machines::MachineStatus;
 use casper_core::mcp::IntegrationInfo;
 use casper_core::preview::PreviewTarget;
@@ -61,6 +61,14 @@ pub enum Change {
 
 type Updates = mpsc::UnboundedSender<Update>;
 
+/// How far getting a CLI ready on a machine is.
+pub enum Setup {
+    Working,
+    /// Waits for a sign-in with the browser, until this is dropped.
+    Browser(#[allow(dead_code)] oneshot::Sender<()>),
+    Failed(String),
+}
+
 pub struct State {
     core: Arc<Manager>,
     file: PathBuf,
@@ -86,6 +94,8 @@ pub struct State {
     pub folder: Option<String>,
     /// How many times the machines are being asked how they are.
     pub checking: usize,
+    /// The CLIs that are being set up, or couldn't be.
+    pub setups: HashMap<(i64, Provider), Setup>,
 }
 
 impl EventEmitter<Change> for State {}
@@ -137,6 +147,7 @@ impl State {
                 machine: None,
                 folder: None,
                 checking: 0,
+                setups: HashMap::new(),
             }
         }))
     }
@@ -207,9 +218,11 @@ impl State {
         })
     }
 
-    /// Adds a machine if `m` has no ID yet (0), or changes one. Then asks it how it is, without waiting for that.
+    /// Adds a machine if `m` has no ID yet (0), or changes one. Then asks it how it is, without waiting for that. A new
+    /// one also gets the CLIs that work here.
     pub fn save_machine(&self, m: Machine, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         let (tell, saved) = oneshot::channel();
+        let new = m.id == 0;
         let save = move |core: Arc<Manager>| async move {
             let m = match m.id {
                 0 => core.add_machine(&m.name, &m.host, &m.user, m.port, &m.icon)?,
@@ -223,7 +236,17 @@ impl State {
             done.await?;
             let id = saved.await.map_err(|e| e.to_string())?;
             if let Ok(checked) = this.update(cx, |this, cx| this.check(Some(id), cx)) {
-                cx.spawn(async move |_| report(checked.await)).detach();
+                cx.spawn(async move |cx| {
+                    report(checked.await);
+                    // One after the other, as each can need the browser.
+                    let missing = this.read_with(cx, |s, _| if new { s.missing(id) } else { vec![] });
+                    for cli in missing.unwrap_or_default() {
+                        if let Ok(ready) = this.update(cx, |s, cx| s.set_up(id, cli, None, cx)) {
+                            ready.await;
+                        }
+                    }
+                })
+                .detach();
             }
             Ok(())
         })
@@ -233,8 +256,61 @@ impl State {
         self.machines(move |core| async move { core.delete_machine(id).map(|()| vec![]) }, cx)
     }
 
-    pub fn install(&self, id: i64, cli: Provider, cx: &mut Context<Self>) -> Task<Result<(), String>> {
-        self.machines(move |core| async move { core.install_cli(id, cli).await.map(|m| vec![m]) }, cx)
+    /// The CLIs that work here, but not yet on the machine `id`, which has to be online.
+    fn missing(&self, id: i64) -> Vec<Provider> {
+        let here = self.local().map_or(&[][..], |m| &m.providers);
+        let there = self.machine(id).filter(|m| m.online).map_or(&[][..], |m| &m.providers);
+        let needed = |i: &&Info| i.path.is_none() || i.problem.as_ref().is_some_and(|p| i.id.signed_out(p));
+        let works = |cli: &Provider| here.iter().any(|h| h.id == *cli && h.problem.is_none());
+        there.iter().filter(needed).map(|i| i.id).filter(works).collect()
+    }
+
+    /// Installs a CLI on a machine and signs it in, whichever it needs. `thread` is where it turned out to be signed out.
+    pub fn set_up(&mut self, id: i64, cli: Provider, thread: Option<i64>, cx: &mut Context<Self>) -> Task<()> {
+        let at = (id, cli);
+        if matches!(self.setups.get(&at), Some(Setup::Working | Setup::Browser(_))) {
+            return Task::ready(());
+        }
+        self.setups.insert(at, Setup::Working);
+        cx.notify();
+        let (open, page) = oneshot::channel::<String>();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let set_up = move |core: Arc<Manager>| async move {
+            tokio::select! {
+                ready = core.set_up(id, cli, thread, open) => ready.map(|m| vec![m]),
+                _ = stopped => Ok(vec![]),
+            }
+        };
+        let ready = self.machines(set_up, cx);
+        cx.spawn(async move |this, cx| {
+            // `stop` has to last as long as the work, also when no page comes.
+            let _stop = match page.await {
+                Ok(page) => {
+                    let _ = this.update(cx, |this, cx| {
+                        cx.open_url(&page);
+                        this.setups.insert(at, Setup::Browser(stop));
+                        cx.notify();
+                    });
+                    None
+                }
+                Err(_) => Some(stop),
+            };
+            let ready = ready.await;
+            let _ = this.update(cx, |this, cx| {
+                match ready {
+                    Ok(()) => this.setups.remove(&at),
+                    Err(e) => this.setups.insert(at, Setup::Failed(e)),
+                };
+                cx.notify();
+            });
+        })
+    }
+
+    /// Stops waiting for the browser.
+    pub fn cancel_setup(&mut self, id: i64, cli: Provider, cx: &mut Context<Self>) {
+        // It's gone from the list once the CLI has ended too.
+        self.setups.insert((id, cli), Setup::Working);
+        cx.notify();
     }
 
     pub fn integrations(&self) -> impl Future<Output = Result<Vec<IntegrationInfo>, String>> + use<> {
@@ -250,8 +326,25 @@ impl State {
         self.call(move |core| async move { core.save_integration(&i.id, i.enabled, &i.url, &i.user, secret).await })
     }
 
+    /// Signs in to an integration with the browser, and switches it on.
+    pub fn sign_in(&self, id: &'static str, cx: &mut Context<Self>) -> Task<Result<IntegrationInfo, String>> {
+        let (open, page) = oneshot::channel::<String>();
+        let signed_in = self.call(move |core| async move { core.sign_in(id, open).await });
+        cx.spawn(async move |_, cx| {
+            // Without a page, the sign-in says why.
+            if let Ok(page) = page.await {
+                cx.update(|cx| cx.open_url(&page));
+            }
+            signed_in.await
+        })
+    }
+
     pub fn test_integration(&self, id: String) -> impl Future<Output = Result<String, String>> + use<> {
         self.call(move |core| async move { core.test_integration(&id).await })
+    }
+
+    pub fn delete_integration(&self, id: String) -> impl Future<Output = Result<(), String>> + use<> {
+        self.call(move |core| async move { core.delete_integration(&id).await })
     }
 
     /// Makes a dev server on a machine reachable from here.
@@ -280,9 +373,15 @@ impl State {
         self.call(move |core| async move { core.find_folder(here, &path).await })
     }
 
-    /// What the user wrote in a thread, or to start any for `None`. The last one comes first.
+    /// The machine and folder a new thread starts in.
+    pub fn place(&self) -> (i64, String) {
+        (self.here().unwrap_or_default(), self.folder().cloned().unwrap_or_default())
+    }
+
+    /// What the user wrote in a thread, or for `None` in all that work where a new one would. The last one comes first.
     pub fn prompts(&self, thread: Option<i64>) -> impl Future<Output = Result<Vec<String>, String>> + use<> {
-        self.call(move |core| async move { core.prompts(thread) })
+        let (machine, folder) = self.place();
+        self.call(move |core| async move { core.prompts(thread, machine, &folder) })
     }
 
     /// Uses the file at `path` for a CLI on this machine, or looks for the CLI again for `None`.
@@ -501,13 +600,12 @@ impl State {
         cx.notify();
     }
 
-    /// The core announces the new title, so there's nothing to update here.
     /// Lists the threads linked to `id` in the sidebar, or hides them.
-    pub fn collapse(&mut self, id: i64, hide: bool, cx: &mut Context<Self>) {
+    pub fn expand(&mut self, id: i64, show: bool, cx: &mut Context<Self>) {
         self.set(
             |p| {
-                p.collapsed.retain(|c| *c != id);
-                p.collapsed.extend(hide.then_some(id));
+                p.expanded.retain(|e| *e != id);
+                p.expanded.extend(show.then_some(id));
             },
             cx,
         );
@@ -516,13 +614,14 @@ impl State {
     /// Lists a thread that's hidden under the one it came from.
     fn reveal(&mut self, mut id: i64, cx: &mut Context<Self>) {
         while let Some(parent) = self.threads.iter().find(|t| t.thread.id == id).and_then(|t| t.thread.parent) {
-            if self.prefs.collapsed.contains(&parent) {
-                self.collapse(parent, false, cx);
+            if !self.prefs.expanded.contains(&parent) {
+                self.expand(parent, true, cx);
             }
             id = parent;
         }
     }
 
+    /// The core announces the new title, so there's nothing to update here.
     pub fn rename(&self, id: i64, title: String) {
         let core = self.core.clone();
         tokio().spawn(async move { report(core.rename_thread(id, &title)) });
@@ -534,8 +633,8 @@ impl State {
             Ok(()) => drop(this.update(cx, |this, cx| {
                 this.threads.retain(|t| t.thread.id != id);
                 this.drafts.remove(&Some(id));
-                if this.prefs.collapsed.contains(&id) {
-                    this.collapse(id, false, cx); // a new thread can get the same number
+                if this.prefs.expanded.contains(&id) {
+                    this.expand(id, false, cx); // a new thread can get the same number
                 }
                 if this.current == Some(id) {
                     this.show(None, cx);

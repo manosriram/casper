@@ -112,7 +112,7 @@ impl Sidebar {
     /// The row of a thread and, unless they're hidden, those of its linked threads. `above` is its parent's place.
     fn family(&self, f: &Family, above: Option<&str>, cx: &Context<Self>) -> Div {
         let place = self.place(f.top, cx);
-        let open = !self.state.read(cx).prefs.collapsed.contains(&f.top.thread.id);
+        let open = self.state.read(cx).prefs.expanded.contains(&f.top.thread.id);
         let shown = if above == Some(&place) { String::new() } else { place.clone() };
         let rows = v_flex().flex_shrink_0().child(self.row(f, open, shown, cx));
         if !open || f.linked.is_empty() {
@@ -137,7 +137,8 @@ impl Sidebar {
             Status::Working => format!("{title}, working"),
             Status::Idle => title.to_string(),
         };
-        let tip = SharedString::from(format!("{title}\n{}", short(&t.thread.folder)));
+        let on = s.machine(t.thread.machine_id).map(|m| format!("@{} ", m.machine.name)).unwrap_or_default();
+        let tip = SharedString::from(format!("{title}\n{on}{}", short(&t.thread.folder)));
         let renaming = self.renaming.as_ref().filter(|r| r.0 == id).map(|r| &r.1);
         let row = item(("thread", id as u64), label, current, cx)
             .h(px(if compact { 28. } else { 44. }))
@@ -165,7 +166,9 @@ impl Sidebar {
         let place = (!place.is_empty() && !crowded).then_some(place);
         let place = place.map(|place| div().text_size(px(11.)).truncate().text_color(faint).child(place));
         let text = if compact {
-            h_flex().gap_1p5().child(name.flex_1()).children(place.map(|p| p.flex_shrink_0().max_w(px(80.))))
+            // The name comes first. A place that doesn't fit beside it goes to a second line, which is cut off.
+            let place = place.map(|p| p.h_full().flex_grow(1.).flex_shrink_0().text_right());
+            h_flex().h(px(20.)).line_height(px(20.)).flex_wrap().overflow_hidden().gap_x_1p5().child(name.max_w_full()).children(place)
         } else {
             v_flex().line_height(relative(1.35)).child(name).children(place)
         };
@@ -182,7 +185,7 @@ impl Sidebar {
                 .tooltip(says)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.state.update(cx, |s, cx| s.collapse(id, open, cx));
+                    this.state.update(cx, |s, cx| s.expand(id, !open, cx));
                 }))
         });
         let end = if self.hovered == Some(id) {
@@ -210,7 +213,7 @@ impl Sidebar {
                 }));
             h_flex().flex_shrink_0().gap_0p5().child(rename).child(delete)
         } else {
-            h_flex().w_2().flex_shrink_0().justify_center().children(dot(status, cx))
+            h_flex().flex_shrink_0().children(dot(status, cx))
         };
         // Not on the whole row, or it would cover the tooltips of the buttons.
         let text = text.id("text").tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));

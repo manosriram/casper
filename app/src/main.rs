@@ -122,9 +122,25 @@ fn menus(cx: &mut App) {
     ]);
 }
 
+/// macOS gives a program outside a bundle, such as `cargo run`'s, the icon of a command-line tool.
+#[cfg(target_os = "macos")]
+fn dock_icon() {
+    use objc2::{AllocAnyThread as _, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{NSBundle, NSData};
+    let Some(main) = MainThreadMarker::new().filter(|_| NSBundle::mainBundle().bundleIdentifier().is_none()) else {
+        return;
+    };
+    let icon = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(include_bytes!("../assets/icon.icns")));
+    // SAFETY: the image is valid, and the app keeps it.
+    unsafe { NSApplication::sharedApplication(main).setApplicationIconImage(icon.as_deref()) };
+}
+
 fn main() {
     let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets).with_quit_mode(QuitMode::LastWindowClosed);
     app.run(|cx| {
+        #[cfg(target_os = "macos")]
+        dock_icon();
         gpui_kit::init(cx);
         let state = State::open(&data_dir(), None, cx);
         if let Ok(state) = &state {

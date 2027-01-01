@@ -1,7 +1,7 @@
 //! The open thread's messages. Only the ones in sight are drawn.
-use super::{button, dot};
+use super::{button, dot, set_up};
 use crate::mentions::{Piece, pieces};
-use crate::state::{Change, State};
+use crate::state::{Change, Setup, State};
 use crate::theme::Palette;
 use casper_core::store::Item;
 use casper_core::threads::Status;
@@ -276,8 +276,23 @@ impl Transcript {
             let alert = div().id("problem").test_support().role(Role::Alert).aria_label(p.clone());
             alert.text_color(cx.theme().danger).child(SelectableText::new("text", p).in_paint_order())
         });
+        // The CLI was signed out when the last turn ended.
+        let sign_in = s.thread().filter(|t| {
+            let said = s.items.last().filter(|i| i.kind == "note" && i.body["error"] == true);
+            said.and_then(|i| i.body["text"].as_str()).is_some_and(|said| t.thread.provider.signed_out(said))
+        });
+        let sign_in = sign_in.map(|t| {
+            let (machine, cli) = (t.thread.machine_id, t.thread.provider);
+            let about = match s.setups.get(&(machine, cli)) {
+                Some(Setup::Browser(_)) => Some("Waiting for you to sign in with your browser…".to_string()),
+                Some(Setup::Failed(e)) => Some(e.clone()),
+                _ => None,
+            };
+            let button = set_up(&self.state, machine, cli, "Sign in", Some(t.thread.id), cx);
+            h_flex().gap_2().text_color(muted).child(button).children(about)
+        });
         let footer = v_flex().pt_3().pb_2().gap_3().text_size(px(13.));
-        footer.children(working).children(away).children(problem).into_any_element()
+        footer.children(working).children(away).children(sign_in).children(problem).into_any_element()
     }
 }
 

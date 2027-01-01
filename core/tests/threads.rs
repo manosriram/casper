@@ -1,12 +1,14 @@
 //! Runs the backend against the fake CLIs in `tests/bin`, and against the real ones with `cargo test -- --ignored`.
 
 use casper_core::agent::Provider;
+use casper_core::machines::MachineStatus;
 use casper_core::store::{Item, Store};
 use casper_core::threads::{Manager, Status, Target, Update};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 struct Casper {
     dir: PathBuf,
@@ -190,7 +192,7 @@ async fn failures_are_shown_and_the_thread_goes_on() {
     assert_eq!(c.find(id, "note").body["text"], "out of memory");
     c.m.send(id, "fail", vec![]).await.unwrap();
     c.until(id, Status::Idle).await;
-    assert_eq!(c.find(id, "note").body["text"], "Not logged in · Please run /login");
+    assert_eq!(c.find(id, "note").body["text"], "Claude Code isn't signed in.");
     c.m.send(id, "ok", vec![]).await.unwrap();
     c.until(id, Status::Idle).await;
     assert_eq!(c.find(id, "text").body["text"], "You said ok");
@@ -313,7 +315,7 @@ async fn acp_failures_are_explained() {
     std::fs::write(c.dir.join("signed-out"), "").unwrap();
     let id = c.create_on(Provider::Antigravity, "one", "a").await;
     c.until(id, Status::Idle).await;
-    assert_eq!(c.find(id, "note").body["text"], "Not signed in. Run agy login in a terminal.");
+    assert_eq!(c.find(id, "note").body["text"], "Antigravity isn't signed in.");
 }
 
 #[tokio::test]
@@ -340,7 +342,7 @@ async fn hand_over_opens_a_linked_thread_that_knows_the_conversation() {
     let id = c.m.hand_over(from, vec![to(Provider::Antigravity, "one")], "go on").await.unwrap().thread.id;
     c.until(id, Status::Idle).await;
     let card = c.m.threads().unwrap().into_iter().find(|t| t.thread.id == id).unwrap();
-    assert!(card.failed && card.last.unwrap().starts_with("Not signed in"));
+    assert!(card.failed && card.last.unwrap().ends_with("isn't signed in."));
 }
 
 #[tokio::test]
@@ -419,8 +421,12 @@ async fn a_message_straight_to_a_model_comes_back_with_its_result() {
     assert!(c.find(from, "text").body["text"].as_str().unwrap().contains("<result from=\"opus\">"));
     assert_eq!(c.m.threads().unwrap().len(), 3);
     // What the agent asked for isn't among the user's own messages.
-    assert_eq!(c.m.prompts(Some(from)).unwrap(), [ask, "the word is tangerine"]);
-    assert_eq!(c.m.prompts(None).unwrap(), [ask, "the word is tangerine"]);
+    let t = c.m.threads().unwrap().into_iter().find(|t| t.thread.id == from).unwrap().thread;
+    let prompts = |thread, machine, folder: &str| c.m.prompts(thread, machine, folder).unwrap();
+    assert_eq!(prompts(Some(from), t.machine_id, &t.folder), [ask, "the word is tangerine"]);
+    // A new thread gets those from its own machine and folder.
+    assert_eq!(prompts(None, t.machine_id, &t.folder), [ask, "the word is tangerine"]);
+    assert!(prompts(None, t.machine_id + 1, &t.folder).is_empty() && prompts(None, t.machine_id, "/").is_empty());
 }
 
 #[tokio::test]
@@ -702,6 +708,38 @@ fn folder_completions() {
     assert!(complete_folder("/definitely-not-a-real-folder-casper").is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cli_on_another_machine_is_signed_in_with_the_browser_here() {
+    let c = launch(&folder(), fake());
+    let m = c.m.add_machine("mini", "signs-in.ts.net", "dev", None, "").unwrap();
+    let out = std::env::temp_dir().join("casper-remote-home/signed-out-signs-in.ts.net");
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    std::fs::write(&out, "").unwrap();
+    let problem = |m: MachineStatus| m.providers.into_iter().find(|p| p.id == Provider::Claude).unwrap().problem;
+    assert_eq!(problem(c.m.probe_machine(m.id).await.unwrap()).unwrap(), "Claude Code isn't signed in.");
+
+    // The browser comes back through a port here. If that didn't sign it in, casper says so.
+    for (code, works) in [("bad", false), ("good", true)] {
+        let (open, page) = oneshot::channel::<String>();
+        let browser = async {
+            let page = reqwest::Url::parse(&page.await.expect("a page")).unwrap();
+            assert_eq!(page.host_str(), Some("claude.com"));
+            let back = page.query_pairs().find(|q| q.0 == "redirect_uri").unwrap().1.replace("localhost", "127.0.0.1");
+            assert_eq!(reqwest::get(format!("{back}?code={code}")).await.unwrap().text().await.unwrap(), "Signed in");
+        };
+        let (ready, ()) = tokio::join!(c.m.set_up(m.id, Provider::Claude, None, open), browser);
+        match ready {
+            Ok(m) => assert!(works && problem(m).is_none()),
+            Err(e) => assert!(!works && e.contains("still isn't signed in"), "{e}"),
+        }
+    }
+
+    // It needs nothing now, so no page opens.
+    let (open, page) = oneshot::channel::<String>();
+    assert!(c.m.set_up(m.id, Provider::Claude, None, open).await.is_ok() && page.await.is_err());
+    c.m.delete_machine(m.id).unwrap();
+}
+
 #[tokio::test]
 async fn remote_machine_probe_run_and_resume() {
     let dir = folder();
@@ -788,6 +826,107 @@ async fn remote_machine_probe_run_and_resume() {
 }
 
 #[tokio::test]
+async fn web_search_gives_the_text_of_the_pages_brave_finds() {
+    use casper_core::mcp::{IntegrationConfig, McpServer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", mock.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut s, _) = mock.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf).await.unwrap();
+        let asked = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+        let ok = asked.starts_with("post /res/v1/llm/context") && asked.contains("x-subscription-token: key");
+        let (status, body) = if ok {
+            (200, r#"{"grounding":{"generic":[{"url":"https://a.dev","title":"A","snippets":["one","two"]}]},"sources":{}}"#)
+        } else {
+            (400, r#"{"error":{"detail":"wrong request"}}"#)
+        };
+        let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        s.write_all(format!("{head}{body}").as_bytes()).await.unwrap();
+    });
+
+    let cfg = IntegrationConfig { enabled: true, url, user: String::new(), secret: Some("key".into()) };
+    let srv = McpServer::start([("brave".into(), cfg)].into(), tokio::sync::mpsc::unbounded_channel().0).await.unwrap();
+    let access = srv.grant(1);
+    let call = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"web_search","arguments":{"query":"a"}}});
+    let req = reqwest::Client::new().post(srv.url()).bearer_auth(&access.token).json(&call);
+    let got: serde_json::Value = req.send().await.unwrap().json().await.unwrap();
+    assert_eq!(got["result"]["content"][0]["text"], "## A\nhttps://a.dev\none\n…\ntwo");
+}
+
+#[tokio::test]
+async fn swiggy_only_hears_of_calls_the_user_approved() {
+    use casper_core::mcp::{IntegrationConfig, McpServer};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let swiggy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", swiggy.local_addr().unwrap());
+    let calls = Arc::new(AtomicU32::new(0));
+    let count = calls.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = swiggy.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = s.read(&mut [0u8; 4096]).await;
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            s.write_all((head + body).as_bytes()).await.unwrap();
+        }
+    });
+    let secret = Some(r#"{"access_token":"t"}"#.to_string());
+    let cfg = IntegrationConfig { enabled: true, url, user: String::new(), secret };
+    let (asks, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    let srv = McpServer::start([("swiggy".into(), cfg)].into(), asks).await.unwrap();
+    let (one, two) = (srv.grant(1), srv.grant(2));
+    assert_ne!(one.token, two.token);
+    let (client, home) = (reqwest::Client::new(), srv.url());
+    let send = |token: &str, body: Value| client.post(&home).bearer_auth(token).json(&body).send();
+    let order = |id: u32| {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": "swiggy_food_order", "arguments": { "n": id } } })
+    };
+
+    let (made, ask) = tokio::join!(send(&two.token, order(1)), async {
+        let ask = asked.recv().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "it waits for the user");
+        let about = (ask.thread, ask.name.clone(), ask.input.clone());
+        ask.answer.send(true).unwrap();
+        about
+    });
+    assert_eq!(ask, (2, "swiggy_food_order".into(), json!({ "n": 1 })));
+    assert_eq!(made.unwrap().json::<Value>().await.unwrap()["result"], json!({ "content": [] }));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let (denied, _) = tokio::join!(send(&one.token, order(2)), async { asked.recv().await.unwrap().answer.send(false) });
+    assert_eq!(denied.unwrap().json::<Value>().await.unwrap()["result"]["isError"], true);
+
+    // Taken back by the agent, but not by another thread's.
+    let back = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 3 } });
+    let (late, _) = tokio::join!(send(&one.token, order(3)), async {
+        let mut ask = asked.recv().await.unwrap();
+        send(&two.token, back.clone()).await.unwrap();
+        assert!(ask.gone.try_recv().is_err_and(|e| e == tokio::sync::oneshot::error::TryRecvError::Empty));
+        send(&one.token, back.clone()).await.unwrap();
+        assert!(ask.gone.await.is_err());
+        assert!(ask.answer.send(true).is_err(), "too late to approve it");
+    });
+    assert_eq!(late.unwrap().json::<Value>().await.unwrap()["result"]["isError"], true);
+
+    // The agent hangs up.
+    let hung = tokio::time::timeout(Duration::from_millis(300), send(&one.token, order(4))).await;
+    assert!(hung.is_err());
+    assert!(asked.recv().await.unwrap().gone.await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "nothing but the approved one got through");
+
+    let token = one.token.clone();
+    drop(one);
+    assert_eq!(send(&token, order(5)).await.unwrap().status(), 401, "its token ends with the agent");
+}
+
+#[tokio::test]
 async fn mcp_server_auth_and_backrest_tool() {
     use casper_core::mcp::{IntegrationConfig, McpServer};
     use std::collections::HashMap;
@@ -817,7 +956,8 @@ async fn mcp_server_auth_and_backrest_tool() {
             secret: None,
         },
     );
-    let srv = McpServer::start(cfg).await.unwrap();
+    let srv = McpServer::start(cfg, tokio::sync::mpsc::unbounded_channel().0).await.unwrap();
+    let access = srv.grant(1);
     let client = reqwest::Client::new();
 
     // Missing token is rejected with 401.
@@ -832,7 +972,7 @@ async fn mcp_server_auth_and_backrest_tool() {
     // tools/list returns `backups`.
     let listed: serde_json::Value = client
         .post(srv.url())
-        .header("Authorization", format!("Bearer {}", srv.token))
+        .header("Authorization", format!("Bearer {}", access.token))
         .json(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
         .send()
         .await
@@ -845,7 +985,7 @@ async fn mcp_server_auth_and_backrest_tool() {
     // tools/call runs Backrest summary report.
     let called: serde_json::Value = client
         .post(srv.url())
-        .header("Authorization", format!("Bearer {}", srv.token))
+        .header("Authorization", format!("Bearer {}", access.token))
         .json(&serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"backups","arguments":{}}}))
         .send()
         .await

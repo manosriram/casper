@@ -1,9 +1,12 @@
 mod acp;
 pub mod agent;
 mod claude;
+mod login;
 pub mod machines;
+mod mail;
 pub mod mcp;
 pub mod preview;
 mod remote;
 pub mod store;
+mod swiggy;
 pub mod threads;

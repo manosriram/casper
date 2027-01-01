@@ -1,9 +1,9 @@
 //! The window on the real core, with the core's fake CLIs. Run inside Claude Code, these need `env -u CLAUDECODE`.
 use crate::prefs::{Density, Theme};
-use crate::state::{DB, Page, State, base, short, tokio};
+use crate::state::{DB, Page, Setup, State, base, short, tokio};
 use crate::{menus, shortcuts, ui::Shell};
 use casper_core::agent::Provider;
-use casper_core::store::Item;
+use casper_core::store::{Item, Store};
 use casper_core::threads::Status;
 use gpui_kit::base::{Root, TextSelection};
 use gpui_kit::test::TestWindowExt;
@@ -92,6 +92,17 @@ impl Casper<'_> {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("never appeared: {id}");
+    }
+
+    fn vanishes(&mut self, id: &'static str) {
+        for _ in 0..500 {
+            if !self.sees(id) {
+                return;
+            }
+            self.cx.executor().advance_clock(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("never went away: {id}");
     }
 
     fn until(&mut self, what: &str, done: impl Fn(&State) -> bool) {
@@ -279,6 +290,7 @@ fn up_and_down_walk_through_earlier_messages(cx: &mut TestAppContext) {
         if c.draft() == "more" {
             break;
         }
+        c.press("down"); // only the older one was there yet
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(c.draft(), "more");
@@ -309,7 +321,32 @@ fn up_and_down_walk_through_earlier_messages(cx: &mut TestAppContext) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(c.draft(), "more", "a new thread has those of all threads");
+    assert_eq!(c.draft(), "more", "a new thread has those from its folder");
+
+    // Another folder has its own, or none.
+    c.press("down");
+    let other = folder().canonicalize().unwrap().to_str().unwrap().to_string();
+    c.state.update(c.cx, |s, cx| {
+        s.folder = Some(other);
+        cx.notify();
+    });
+    for _ in 0..20 {
+        c.press("up");
+        assert_eq!(c.draft(), "");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    c.state.update(c.cx, |s, cx| {
+        s.folder = None;
+        cx.notify();
+    });
+    for _ in 0..500 {
+        c.press("up");
+        if !c.draft().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(c.draft(), "more", "back in the first folder");
 }
 
 #[gpui_kit::test]
@@ -487,25 +524,35 @@ fn linked_threads_can_be_hidden_under_their_parent(cx: &mut TestAppContext) {
     c.until("a linked thread", |s| s.threads.iter().any(|t| t.thread.parent == Some(parent)));
     let child = c.state.read_with(c.cx, |s, _| s.threads.iter().find(|t| t.thread.parent == Some(parent)).unwrap().thread.id);
     let listed = |c: &mut Casper, id: i64| c.with(|w, _| w.try_find(("thread", id as u64)).is_some());
-    assert!(listed(&mut c, parent) && listed(&mut c, child));
+    assert!(listed(&mut c, parent) && !listed(&mut c, child), "they're hidden at first");
 
-    assert_eq!(c.label("linked"), "Hide 1 linked thread");
-    c.click("linked");
-    assert!(listed(&mut c, parent) && !listed(&mut c, child));
     assert_eq!(c.label("linked"), "Show 1 linked thread");
-    assert_eq!(c.state.read_with(c.cx, |s, _| s.current), Some(parent), "hiding them opens nothing");
+    c.click("linked");
+    assert!(listed(&mut c, parent) && listed(&mut c, child));
+    assert_eq!(c.label("linked"), "Hide 1 linked thread");
+    assert_eq!(c.state.read_with(c.cx, |s, _| s.current), Some(parent), "showing them opens nothing");
     let again = c.cx.update(|cx| State::open(&dir, fake(), cx).unwrap());
-    assert_eq!(c.cx.update(|cx| again.read(cx).prefs.collapsed.clone()), [parent]);
+    assert_eq!(c.cx.update(|cx| again.read(cx).prefs.expanded.clone()), [parent]);
 
     // Opening one from a card in the chat lists it again.
+    c.click("linked");
+    assert!(!listed(&mut c, child));
     c.show(child);
     assert!(listed(&mut c, child));
 
-    c.click("linked");
+    // It has the model that was mentioned. The next new thread doesn't start with that one.
+    c.status(child, Status::Idle);
+    c.command("n");
+    assert!(c.sees("logo"));
+    c.write("hello");
+    c.press("enter");
+    c.until("a new thread", |s| s.thread().is_some_and(|t| t.thread.parent.is_none() && t.thread.id != parent));
+    assert_eq!(c.state.read_with(c.cx, |s, _| s.thread().unwrap().thread.model.clone()), "claude-opus-9");
+
     c.state.update(c.cx, |s, cx| s.delete(parent, cx));
-    c.until("deleted", |s| s.threads.len() == 1);
+    c.until("deleted", |s| s.threads.len() == 2);
     assert!(listed(&mut c, child), "it stands on its own now");
-    assert!(c.state.read_with(c.cx, |s, _| s.prefs.collapsed.is_empty()));
+    assert!(c.state.read_with(c.cx, |s, _| s.prefs.expanded.is_empty()));
 }
 
 #[gpui_kit::test]
@@ -547,6 +594,57 @@ fn the_first_thread_starts_from_an_empty_window(cx: &mut TestAppContext) {
     c.state.update(c.cx, |s, _| s.folder = None);
     c.press("enter");
     c.until("a second one", |s| s.items.iter().any(|i| i.body["text"] == "You said again"));
+}
+
+/// Signs in on the page that opens, once it isn't `last` any more. Returns it.
+fn sign_in(c: &mut Casper, last: Option<String>) -> Option<String> {
+    c.until("the browser", |s| s.setups.values().any(|s| matches!(s, Setup::Browser(_))));
+    let page = c.cx.opened_url();
+    assert_ne!(page, last);
+    let back = page.as_ref().unwrap().split_once("localhost%3A").unwrap().1;
+    let port: u16 = back.split_once('%').unwrap().0.parse().unwrap();
+    let mut browser = TcpStream::connect(("localhost", port)).unwrap();
+    browser.write_all(b"GET /callback?code=good HTTP/1.0\r\n\r\n").unwrap();
+    let _ = browser.read_to_string(&mut String::new());
+    page
+}
+
+#[gpui_kit::test]
+fn a_new_machine_is_set_up_and_a_signed_out_cli_is_signed_in(cx: &mut TestAppContext) {
+    let mut c = launch(folder(), cx);
+    c.models();
+    let out = std::env::temp_dir().join("casper-remote-home/signed-out-mini.app.test");
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    std::fs::write(&out, "").unwrap();
+    c.state.update(c.cx, |s, cx| s.show_settings(Some(Page::Machines), cx));
+    c.click("add-machine");
+    c.write("mini");
+    c.click("host");
+    c.write("mini.app.test");
+    c.press("enter");
+    let claude = |s: &State, name: &str| {
+        let m = s.prefs.machines.iter().find(|m| m.machine.name == name);
+        m.and_then(|m| m.providers.iter().find(|p| p.id == Provider::Claude)).map(|p| p.problem.is_none())
+    };
+    // Nothing has to be clicked. A cancelled sign-in can be started again.
+    c.until("the browser", |s| s.setups.values().any(|s| matches!(s, Setup::Browser(_))));
+    assert_eq!(c.state.read_with(c.cx, |s, _| claude(s, "mini")), Some(false));
+    let page = c.cx.opened_url();
+    c.click("set-up-claude");
+    c.until("cancelled", |s| s.setups.is_empty());
+    c.click("set-up-claude");
+    let page = sign_in(&mut c, page);
+    c.until("signed in", |s| s.setups.is_empty() && claude(s, "mini") == Some(true));
+    assert!(!c.sees("set-up-claude"));
+
+    // A login that ran out shows in the thread, and that's where it's renewed.
+    let id = c.create("fail");
+    c.show(id);
+    c.until("the problem", |s| s.items.last().is_some_and(|i| i.body["text"] == "Claude Code isn't signed in."));
+    c.click("set-up-claude");
+    sign_in(&mut c, page);
+    c.until("signed in", |s| s.items.last().is_some_and(|i| i.body["text"] == "Signed in. Send your message again."));
+    assert!(!c.sees("set-up-claude"));
 }
 
 #[gpui_kit::test]
@@ -672,6 +770,10 @@ fn settings_change_what_new_threads_start_with(cx: &mut TestAppContext) {
     c.until("it's found again", |s| path(s).is_some_and(|p| p != own) && s.prefs.programs.is_empty());
 
     // An integration shows its fields when asked to, or when it can't be switched on without them.
+    // These ids, so no real password in the Keychain is ever touched.
+    let store = Store::open(&dir.join(DB)).unwrap();
+    store.save_integration("email:98", false, "imap.a.b", "me@a.b").unwrap();
+    store.save_integration("email:99", false, "imap.c.d", "work@c.d").unwrap();
     c.click("Integrations");
     c.appears("fields-immich");
     assert!(!c.sees("test"));
@@ -679,7 +781,23 @@ fn settings_change_what_new_threads_start_with(cx: &mut TestAppContext) {
     assert!(c.sees("test"));
     c.click("fields-immich");
     c.click("enabled-immich");
-    assert_eq!(c.label("said"), "Enter its address first.");
+    assert_eq!(c.label("said"), "This is missing: address.");
+    c.click("fields-immich");
+    c.click("enabled-brave");
+    assert_eq!(c.label("said"), "This is missing: API key.");
+    c.click("fields-brave");
+    c.click("fields-swiggy");
+    assert!(c.sees("sign-in") && !c.sees("save"));
+    // One of several emails goes on the second click, and the last one stays.
+    c.click("fields-swiggy");
+    c.click("fields-email:99");
+    c.click("remove");
+    assert!(c.sees("fields-email:99") && store.integrations().unwrap().iter().any(|i| i.id == "email:99"));
+    c.click("remove");
+    c.vanishes("fields-email:99");
+    c.click("fields-email:98");
+    assert!(c.sees("save") && !c.sees("remove") && !c.sees("add-another"));
+    assert!(store.integrations().unwrap().iter().all(|i| i.id != "email:99"));
     c.click("Providers");
     c.click("claude");
 

@@ -1,12 +1,31 @@
 #!/usr/bin/env node
 // Speaks Claude Code's stream-json protocol. What it does depends on the message it gets.
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { lead } from "./lead.mjs";
 
 const args = process.argv.slice(2);
 if (args[0] === "--version") console.log("9.9.9 (Claude Code)"), process.exit();
-if (args[0] === "auth") console.log('{"loggedIn":true}'), process.exit();
+// A test signs a machine out with this file. Signing in waits for the browser, like the real one.
+const out_file = `${process.env.HOME}/signed-out-${process.env.FAKE_HOST}`;
+if (args[0] === "auth" && args[1] === "login") {
+  const server = createServer((req, res) => {
+    if (!req.url.startsWith("/callback?code=")) return res.writeHead(404).end();
+    if (req.url.endsWith("=good")) rmSync(out_file, { force: true });
+    res.end("Signed in", () => process.exit());
+  });
+  await new Promise((ready) => server.listen(0, "::1", ready));
+  const back = encodeURIComponent(`http://localhost:${server.address().port}/callback`);
+  console.log("Opening browser to sign in…\nIf the browser didn't open, visit: https://claude.ai/oauth/by-hand");
+  execFileSync(process.env.BROWSER, [`https://claude.com/cai/oauth/authorize?redirect_uri=${back}`]);
+  await new Promise(() => {});
+}
+if (args[0] === "auth") {
+  const loggedIn = !existsSync(out_file);
+  console.log(JSON.stringify({ loggedIn })), process.exit(loggedIn ? 0 : 1);
+}
 const flag = (n) => args[args.indexOf(n) + 1];
 const resumed = args.includes("--resume") ? flag("--resume") : null;
 const session = resumed ?? "session-1";

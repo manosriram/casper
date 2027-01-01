@@ -10,21 +10,47 @@ mod sidebar;
 mod transcript;
 
 use crate::{PreviewAddress, prefs};
-use crate::state::{Page, State, short};
+use crate::state::{Page, Setup, State, short};
 use crate::theme::{self, Palette};
 use casper_core::agent::Provider;
 use casper_core::threads::Status;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, TitleBar, WindowExt, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
 use composer::Composer;
 use preview::Preview;
 use settings::Settings;
 use sidebar::Sidebar;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use transcript::Transcript;
+
+/// Gets a CLI ready on the machine `id` with one click, and shows that it's at it.
+fn set_up(state: &Entity<State>, id: i64, cli: Provider, label: &'static str, thread: Option<i64>, cx: &App) -> AnyElement {
+    let s = state.read(cx);
+    let on = s.machine(id).map_or("", |m| &m.machine.name);
+    let (state, name) = (state.clone(), SharedString::from(format!("set-up-{}", cli.id())));
+    match s.setups.get(&(id, cli)) {
+        Some(Setup::Working) => {
+            let working = div().id(name).role(Role::Image).aria_label("Setting up");
+            working.child(Spinner::new().small()).into_any_element()
+        }
+        Some(Setup::Browser(_)) => {
+            let cancel = button(name).outline().xsmall().label("Cancel").tooltip("Waiting for you to sign in with your browser");
+            let cancel = cancel.accessibility_label(format!("Cancel signing in to {} on {on}", cli.name()));
+            cancel.on_click(move |_, _, cx| state.update(cx, |s, cx| s.cancel_setup(id, cli, cx))).into_any_element()
+        }
+        _ => {
+            let start = button(name).outline().xsmall().label(label);
+            let start = start.accessibility_label(format!("{label}: {} on {on}", cli.name()));
+            let start = start.on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_up(id, cli, thread, cx)).detach());
+            start.into_any_element()
+        }
+    }
+}
 
 pub struct Shell {
     parts: Result<Parts, String>,
@@ -236,8 +262,10 @@ impl Render for Shell {
             v_flex().flex_1().min_h_0().child(div().flex_1().min_h_0().child(transcript.clone())).child(composer)
         });
         let new = (s.current.is_none() && s.settings.is_none()).then(|| {
-            let space = || div().flex_shrink_1().flex_basis(relative(0.34));
-            v_flex().id("new").flex_1().min_h_0().items_center().p_6().child(space()).child(composer.clone())
+            // The logo's own line ends where the space did, so the message stays where it was.
+            let logo = h_flex().flex_1().items_end().pb_4().child(logo(px(72.)));
+            let above = div().flex_shrink_1().flex_basis(relative(0.34)).flex().flex_col().items_center().child(logo);
+            v_flex().id("new").flex_1().min_h_0().items_center().p_6().child(above).child(composer.clone())
         });
         let main = v_flex().id("main").flex_1().min_w_0().h_full().child(bar).children(chat).children(new);
         let main = main.children(s.settings.map(|_| div().flex_1().min_h_0().child(settings.clone())));
@@ -267,6 +295,14 @@ impl Render for Shell {
             .child(main.relative().children(side_edge).children(wide_edge))
             .children(right)
     }
+}
+
+/// The ghost by itself. Not the SVG, whose blurs take seconds to draw in a debug build.
+fn logo(size: Pixels) -> impl IntoElement {
+    static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+        Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../../assets/logo.png").to_vec()))
+    });
+    div().id("logo").test_support().role(Role::Image).aria_label("casper").child(img(LOGO.clone()).size(size))
 }
 
 /// An empty strip at the top of the window that moves it.

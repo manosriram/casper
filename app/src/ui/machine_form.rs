@@ -178,6 +178,11 @@ impl Render for MachineForm {
             let hint = "Leave unselected and casper picks one when it connects.";
             div().text_size(px(11.)).text_color(Palette::of(cx).faint).child(hint)
         });
+        let setup = new.then(|| {
+            div().text_size(px(12.)).child(
+                "casper also installs the agents you use on this Mac, and opens your browser to sign in to the ones that need it.",
+            )
+        });
         let error = self.error.clone().map(|e| {
             let alert = div().id("form-error").test_support().role(Role::Alert).aria_label(e.clone());
             alert.text_color(cx.theme().danger).child(e)
@@ -195,6 +200,7 @@ impl Render for MachineForm {
             .children(host)
             .children(login)
             .child(v_flex().gap_1().child("Icon").child(icons).children(hint))
+            .children(setup)
             .children(error)
             .child(buttons.child(cancel.on_click(|_, window, cx| window.close_dialog(cx))).child(save))
     }

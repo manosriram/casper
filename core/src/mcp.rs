@@ -1,23 +1,132 @@
-//! Shared loopback-only MCP server for casper integrations (Backrest, Immich).
+//! Shared loopback-only MCP server for casper integrations.
 //! Keys stay on this Mac (macOS Keychain); CLIs only see tool results, locally or over an SSH `-R` tunnel.
 
+use crate::{mail, swiggy};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
+
+/// Something that's typed in Settings.
+#[derive(Debug)]
+pub struct Field {
+    pub label: &'static str,
+    /// What it looks like.
+    pub hint: &'static str,
+    pub required: bool,
+}
+
+/// A service casper can connect to, and what it needs for that.
+#[derive(Debug)]
+pub struct Integration {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    /// What its address looks like, if the user has one of their own.
+    pub address: Option<&'static str>,
+    pub user: Option<Field>,
+    pub secret: Field,
+    /// Whether the secret comes from a sign-in with the browser.
+    pub sign_in: bool,
+}
+
+pub static INTEGRATIONS: [Integration; 5] = [
+    Integration {
+        id: "backrest",
+        name: "Backrest",
+        description: "Read-only homelab backup status and recent failure reports.",
+        address: Some("http://100.x.y.z:9898"),
+        user: Some(Field { label: "Username (optional)", hint: "admin", required: false }),
+        secret: Field { label: "Password (optional)", hint: "Enter password", required: false },
+        sign_in: false,
+    },
+    Integration {
+        id: "immich",
+        name: "Immich",
+        description: "Search your photo library by people, scene description, or date.",
+        address: Some("http://100.x.y.z:2283"),
+        user: None,
+        secret: Field { label: "API key", hint: "Enter key", required: true },
+        sign_in: false,
+    },
+    Integration {
+        id: "email",
+        name: "Email",
+        description: "Search and read your mail over IMAP. Nothing is sent, moved or marked as read. Gmail and iCloud \
+            need an app password.",
+        address: Some("imap.gmail.com"),
+        user: Some(Field { label: "Email address", hint: "you@example.com", required: true }),
+        secret: Field { label: "Password", hint: "Enter app password", required: true },
+        sign_in: false,
+    },
+    Integration {
+        id: "brave",
+        name: "Brave Search",
+        description: "Search the web and get the matching parts of the pages. Needs a key from \
+            api-dashboard.search.brave.com.",
+        address: None,
+        user: None,
+        secret: Field { label: "API key", hint: "Enter key", required: true },
+        sign_in: false,
+    },
+    Integration {
+        id: "swiggy",
+        name: "Swiggy",
+        description: "Order food and groceries, and book tables and events. Agents ask before every step.",
+        address: None,
+        user: None,
+        secret: Field { label: "Sign-in", hint: "", required: true },
+        sign_in: true,
+    },
+];
+
+impl Integration {
+    pub fn find(id: &str) -> Result<&'static Self, String> {
+        let kind = id.split(':').next().unwrap_or_default();
+        INTEGRATIONS.iter().find(|i| i.id == kind).ok_or_else(|| format!("Unknown integration: {id}"))
+    }
+
+    /// Whether there can be several of it. The ones after the first have ids like `email:2`.
+    pub fn several(&self) -> bool {
+        self.id == "email"
+    }
+
+    /// What's still missing before it can be used.
+    pub fn missing(&self, url: &str, user: &str, has_secret: bool) -> Option<&'static str> {
+        let user_missing = self.user.as_ref().filter(|u| u.required && user.trim().is_empty());
+        match () {
+            () if self.address.is_some() && url.trim().is_empty() => Some("address"),
+            () if user_missing.is_some() => user_missing.map(|u| u.label),
+            () if self.secret.required && !has_secret => Some(self.secret.label),
+            () => None,
+        }
+    }
+
+    fn ready(&self, c: &IntegrationConfig) -> bool {
+        let has_secret = c.secret.as_deref().is_some_and(|s| !s.is_empty());
+        c.enabled && self.missing(&c.url, &c.user, has_secret).is_none()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct IntegrationInfo {
+    pub kind: &'static Integration,
     pub id: String,
-    pub name: String,
-    pub description: String,
     pub enabled: bool,
     pub url: String,
     pub user: String,
     pub has_secret: bool,
+}
+
+impl IntegrationInfo {
+    /// One that isn't set up yet.
+    pub fn new(kind: &'static Integration, id: String) -> Self {
+        Self { kind, id, enabled: false, url: String::new(), user: String::new(), has_secret: false }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -28,34 +137,106 @@ pub struct IntegrationConfig {
     pub secret: Option<String>,
 }
 
+/// A tool call that waits for the user, whatever the agent's CLI already asked. Without an answer, it isn't made.
+pub struct Ask {
+    pub thread: i64,
+    pub name: String,
+    pub input: Value,
+    pub answer: oneshot::Sender<bool>,
+    /// Ends when the agent no longer waits for it.
+    pub gone: oneshot::Receiver<()>,
+}
+
+/// Lets the agent of one thread in, until it's dropped.
+pub struct Access {
+    pub token: String,
+    threads: Arc<RwLock<HashMap<String, i64>>>,
+}
+
+impl Drop for Access {
+    fn drop(&mut self) {
+        self.threads.write().unwrap_or_else(PoisonError::into_inner).remove(&self.token);
+    }
+}
+
+/// Calls that wait for the user, by thread and request id. Without its sender, a call is taken back.
+type Waiting = HashMap<(i64, String), oneshot::Sender<()>>;
+
 /// Live handle to the running loopback MCP server.
 #[derive(Clone)]
 pub struct McpServer {
     pub port: u16,
-    pub token: String,
-    configs: Arc<RwLock<HashMap<String, IntegrationConfig>>>,
+    /// The thread each token is for.
+    threads: Arc<RwLock<HashMap<String, i64>>>,
+    asks: mpsc::UnboundedSender<Ask>,
+    waiting: Arc<Mutex<Waiting>>,
+    configs: Configs,
+    /// Swiggy's tools, once all of its servers have listed theirs.
+    swiggy: Arc<RwLock<Vec<Value>>>,
 }
 
+type Configs = Arc<RwLock<HashMap<String, IntegrationConfig>>>;
+
 impl McpServer {
-    /// Starts the loopback MCP HTTP server on `127.0.0.1:0` with a random bearer token.
-    pub async fn start(initial: HashMap<String, IntegrationConfig>) -> Result<Self, String> {
+    /// Starts the loopback MCP HTTP server on `127.0.0.1:0`. `asks` gets the calls that need the user's approval.
+    pub async fn start(
+        initial: HashMap<String, IntegrationConfig>,
+        asks: mpsc::UnboundedSender<Ask>,
+    ) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| format!("MCP bind failed: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let token = random_token();
         let configs = Arc::new(RwLock::new(initial));
-        let server = Self { port, token: token.clone(), configs: configs.clone() };
+        let server = Self {
+            port,
+            threads: Arc::default(),
+            asks,
+            waiting: Arc::default(),
+            configs,
+            swiggy: Arc::default(),
+        };
+        let this = server.clone();
 
         tokio::spawn(async move {
             let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap_or_default();
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else { continue };
-                let (tok, cfgs, http) = (token.clone(), configs.clone(), client.clone());
+                let (this, http) = (this.clone(), client.clone());
                 tokio::spawn(async move {
-                    let _ = handle_conn(&mut sock, &tok, &cfgs, &http).await;
+                    let _ = handle_conn(&mut sock, &this, &http).await;
                 });
             }
         });
         Ok(server)
+    }
+
+    /// A token of its own for the agent of a thread.
+    pub fn grant(&self, thread: i64) -> Access {
+        let token = random_token();
+        self.threads.write().unwrap_or_else(PoisonError::into_inner).insert(token.clone(), thread);
+        Access { token, threads: self.threads.clone() }
+    }
+
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the user lets a thread make this call. `hung_up` ends when its agent is gone: nobody would hear how the call
+    /// went, and the agent might make it again.
+    async fn approved(&self, call: (i64, String), name: &str, args: &Value, hung_up: impl Future<Output = ()>) -> bool {
+        let (answer, answered) = oneshot::channel();
+        let (_waits, gone) = oneshot::channel();
+        let (keep, taken_back) = oneshot::channel();
+        self.waiting().insert(call.clone(), keep);
+        let ask = Ask { thread: call.0, name: name.into(), input: args.clone(), answer, gone };
+        let yes = self.asks.send(ask).is_ok()
+            && tokio::select! {
+                biased;
+                () = hung_up => false,
+                _ = taken_back => false,
+                yes = answered => yes.unwrap_or(false),
+            };
+        self.waiting().remove(&call);
+        yes
     }
 
     pub fn url(&self) -> String {
@@ -63,39 +244,105 @@ impl McpServer {
     }
 
     pub fn has_enabled(&self) -> bool {
-        self.configs
-            .read()
-            .map(|c| c.values().any(|v| v.enabled && !v.url.trim().is_empty()))
-            .unwrap_or(false)
+        let all = self.configs.read().unwrap_or_else(PoisonError::into_inner);
+        all.iter().any(|(id, c)| Integration::find(id).is_ok_and(|i| i.ready(c)))
     }
 
     pub fn set_config(&self, id: &str, cfg: IntegrationConfig) {
         if let Ok(mut map) = self.configs.write() {
             map.insert(id.to_string(), cfg);
         }
+        if let Ok(mut tools) = self.swiggy.write() {
+            tools.clear(); // another account can have others
+        }
+    }
+
+    pub fn remove_config(&self, id: &str) {
+        self.configs.write().unwrap_or_else(PoisonError::into_inner).remove(id);
+    }
+
+    /// The email accounts that can be used.
+    fn accounts(&self) -> Vec<IntegrationConfig> {
+        let all = self.configs.read().unwrap_or_else(PoisonError::into_inner);
+        let usable = |(id, c): &(&String, &IntegrationConfig)| {
+            Integration::find(id).is_ok_and(|i| i.id == "email" && i.ready(c))
+        };
+        let mut all: Vec<_> = all.iter().filter(usable).map(|(_, c)| c.clone()).collect();
+        all.sort_by(|a, b| a.user.cmp(&b.user));
+        all
+    }
+
+    fn config(&self, id: &str) -> Option<IntegrationConfig> {
+        self.configs.read().ok()?.get(id).cloned()
+    }
+
+    /// How an integration is set up, if it's on and has all it needs.
+    fn ready(&self, id: &str) -> Option<IntegrationConfig> {
+        self.config(id).filter(|c| Integration::find(id).is_ok_and(|i| i.ready(c)))
+    }
+
+    /// Swiggy's address and sign-in, which is renewed in time.
+    async fn swiggy(&self, client: &reqwest::Client, c: IntegrationConfig) -> (String, String) {
+        // One at a time, as each renewal replaces the sign-in that the next one needs.
+        static RENEWING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _renewing = RENEWING.lock().await;
+        let c = self.config("swiggy").unwrap_or(c);
+        let home = if c.url.is_empty() { swiggy::HOME.to_string() } else { c.url.clone() };
+        let mut secret = c.secret.clone().unwrap_or_default();
+        if let Some(new) = swiggy::renew(client, &home, &secret).await {
+            if let Err(e) = set_secret("swiggy", &new) {
+                eprintln!("casper: {e}");
+            }
+            if let Ok(mut map) = self.configs.write() {
+                map.insert("swiggy".into(), IntegrationConfig { secret: Some(new.clone()), ..c });
+            }
+            secret = new;
+        }
+        (home, secret)
+    }
+
+    async fn swiggy_tools(&self, client: &reqwest::Client, c: IntegrationConfig) -> Result<Vec<Value>, (Vec<Value>, String)> {
+        let known = self.swiggy.read().map(|t| t.clone()).unwrap_or_default();
+        if !known.is_empty() {
+            return Ok(known);
+        }
+        let (home, secret) = self.swiggy(client, c).await;
+        let (tools, all) = swiggy::tools(client, &home, &secret).await;
+        all.map_err(|e| (tools.clone(), e))?;
+        if let Ok(mut known) = self.swiggy.write() {
+            known.clone_from(&tools);
+        }
+        Ok(tools)
+    }
+
+    /// Signs in with the browser: `open` gets the page to show. Returns the secret.
+    pub async fn sign_in(&self, id: &str, open: oneshot::Sender<String>) -> Result<String, String> {
+        if !Integration::find(id)?.sign_in {
+            return Err(format!("{id} has no sign-in."));
+        }
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
+        swiggy::sign_in(&client, swiggy::HOME, open).await
     }
 
     pub async fn test(&self, id: &str) -> Result<String, String> {
-        let cfg = self
-            .configs
-            .read()
-            .ok()
-            .and_then(|m| m.get(id).cloned())
-            .ok_or_else(|| format!("Unknown integration: {id}"))?;
+        let cfg = self.config(id).ok_or_else(|| format!("Unknown integration: {id}"))?;
+        let has_secret = cfg.secret.as_deref().is_some_and(|s| !s.is_empty());
+        if let Some(missing) = Integration::find(id)?.missing(&cfg.url, &cfg.user, has_secret) {
+            return Err(format!("This is missing: {missing}."));
+        }
         let client = reqwest::Client::builder().timeout(Duration::from_secs(12)).build().map_err(|e| e.to_string())?;
-        match id {
+        match Integration::find(id)?.id {
             "backrest" => test_backrest(&client, &cfg).await,
             "immich" => test_immich(&client, &cfg).await,
+            "email" => mail::run(&cfg, None, &Value::Null).await,
+            "brave" => run_brave(&client, &cfg, &json!({ "query": "brave search" })).await.map(|_| "Connected.".into()),
+            "swiggy" => match self.swiggy_tools(&client, cfg).await {
+                Ok(tools) => Ok(format!("Connected — {} tools.", tools.len())),
+                Err((_, e)) => Err(e),
+            },
             _ => Err(format!("Unknown integration: {id}")),
         }
     }
-}
-
-pub fn known_integrations() -> [(&'static str, &'static str, &'static str); 2] {
-    [
-        ("backrest", "Backrest", "Read-only homelab backup status and recent failure reports."),
-        ("immich", "Immich", "Search your photo library by people, scene description, or date."),
-    ]
 }
 
 // ---- OS Keychain helpers (macOS Keychain via `security`, never stored in SQLite) ----
@@ -161,8 +408,7 @@ pub(crate) fn random_token() -> String {
 
 async fn handle_conn(
     sock: &mut tokio::net::TcpStream,
-    token: &str,
-    configs: &Arc<RwLock<HashMap<String, IntegrationConfig>>>,
+    server: &McpServer,
     client: &reqwest::Client,
 ) -> Result<(), ()> {
     let mut raw = Vec::with_capacity(4096);
@@ -209,10 +455,14 @@ async fn handle_conn(
         body.extend_from_slice(&chunk[..n]);
     }
 
-    if auth != format!("Bearer {token}") {
+    let thread = {
+        let threads = server.threads.read().unwrap_or_else(PoisonError::into_inner);
+        auth.strip_prefix("Bearer ").and_then(|token| threads.get(token).copied())
+    };
+    let Some(thread) = thread else {
         write_http(sock, 401, "Unauthorized", &json!({ "error": "Unauthorized" })).await;
         return Ok(());
-    }
+    };
     if method != "POST" || !path.starts_with("/mcp") {
         write_http(sock, 404, "Not Found", &json!({ "error": "Not found" })).await;
         return Ok(());
@@ -230,6 +480,9 @@ async fn handle_conn(
     let rpc_method = req["method"].as_str().unwrap_or_default();
     let params = &req["params"];
 
+    if rpc_method == "notifications/cancelled" {
+        server.waiting().remove(&(thread, params["requestId"].to_string()));
+    }
     if id.is_none() || rpc_method.starts_with("notifications/") {
         let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let _ = sock.write_all(resp.as_bytes()).await;
@@ -242,15 +495,14 @@ async fn handle_conn(
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "casper", "version": env!("CARGO_PKG_VERSION") }
         })),
-        "tools/list" => Ok(json!({ "tools": list_tools(configs) })),
+        "tools/list" => Ok(json!({ "tools": list_tools(server, client).await })),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
-            let args = &params["arguments"];
-            let (text, is_error) = call_tool(name, args, configs, client).await;
-            Ok(json!({
-                "content": [{ "type": "text", "text": text }],
-                "isError": is_error
-            }))
+            let none = json!({});
+            let args = Some(&params["arguments"]).filter(|a| !a.is_null()).unwrap_or(&none);
+            let call = (thread, id.as_ref().unwrap_or(&Value::Null).to_string());
+            let hung_up = async { while sock.read(&mut chunk).await.is_ok_and(|n| n > 0) {} };
+            Ok(call_tool(name, args, server, client, server.approved(call, name, args, hung_up)).await)
         }
         _ => Err((-32601, format!("Method not found: {rpc_method}"))),
     };
@@ -272,17 +524,16 @@ async fn write_http(sock: &mut tokio::net::TcpStream, status: u16, reason: &str,
     let _ = sock.write_all(resp.as_bytes()).await;
 }
 
-fn list_tools(configs: &Arc<RwLock<HashMap<String, IntegrationConfig>>>) -> Vec<Value> {
-    let map = configs.read().map(|m| m.clone()).unwrap_or_default();
+async fn list_tools(server: &McpServer, client: &reqwest::Client) -> Vec<Value> {
     let mut tools = vec![];
-    if map.get("backrest").is_some_and(|c| c.enabled && !c.url.trim().is_empty()) {
+    if server.ready("backrest").is_some() {
         tools.push(json!({
             "name": "backups",
             "description": "Check homelab backups (Backrest/restic): each plan's last run, status, bytes added, next scheduled run, 30-day counts, and latest failure reason. Read-only.",
             "inputSchema": { "type": "object", "properties": {} }
         }));
     }
-    if map.get("immich").is_some_and(|c| c.enabled && !c.url.trim().is_empty() && c.secret.as_deref().is_some_and(|s| !s.is_empty())) {
+    if server.ready("immich").is_some() {
         tools.push(json!({
             "name": "photos",
             "description": "Search the user's Immich photo library by people, scene description, or date range. Read-only.",
@@ -299,31 +550,134 @@ fn list_tools(configs: &Arc<RwLock<HashMap<String, IntegrationConfig>>>) -> Vec<
             }
         }));
     }
+    let accounts: Vec<String> = server.accounts().into_iter().map(|a| a.user).collect();
+    if !accounts.is_empty() {
+        let first = tools.len();
+        let folder = json!({ "type": "string", "description": "Default INBOX. Gmail has everything in '[Gmail]/All Mail'" });
+        tools.push(json!({
+            "name": "emails",
+            "description": "Search the user's email, newest first. Returns ids to read with `email`. Without arguments, lists the latest. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Text anywhere in the email" },
+                    "from": { "type": "string", "description": "Part of the sender's name or address" },
+                    "subject": { "type": "string", "description": "Part of the subject" },
+                    "since": { "type": "string", "description": "YYYY-MM-DD" },
+                    "before": { "type": "string", "description": "YYYY-MM-DD" },
+                    "unread": { "type": "boolean", "description": "True for unread ones only" },
+                    "folder": folder,
+                    "limit": { "type": "number", "description": "1-50 (default 20)" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "email",
+            "description": "Read one of the user's emails. Doesn't mark it as read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "number", "description": "From `emails`" },
+                    "folder": folder
+                },
+                "required": ["id"]
+            }
+        }));
+        if accounts.len() > 1 {
+            let account = json!({ "type": "string", "enum": accounts, "description": "`emails` searches all of them without it" });
+            for tool in &mut tools[first..] {
+                tool["inputSchema"]["properties"]["account"] = account.clone();
+            }
+            tools[first + 1]["inputSchema"]["required"] = json!(["id", "account"]);
+        }
+    }
+    if server.ready("brave").is_some() {
+        tools.push(json!({
+            "name": "web_search",
+            "description": "Search the web with Brave. Returns the parts of the pages that match, so there's often no need to fetch them.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "At most 600 characters" },
+                    "freshness": { "type": "string", "description": "pd, pw, pm or py for the past day, week, month or year, or YYYY-MM-DDtoYYYY-MM-DD" }
+                },
+                "required": ["query"]
+            }
+        }));
+    }
+    if let Some(c) = server.ready("swiggy") {
+        tools.extend(server.swiggy_tools(client, c).await.unwrap_or_else(|(some, e)| {
+            eprintln!("casper: {e}");
+            some
+        }));
+    }
     tools
 }
 
+/// `approved` asks the user, for the tools that need it.
 async fn call_tool(
     name: &str,
     args: &Value,
-    configs: &Arc<RwLock<HashMap<String, IntegrationConfig>>>,
+    server: &McpServer,
     client: &reqwest::Client,
-) -> (String, bool) {
-    let cfg = configs.read().ok().and_then(|m| match name {
-        "backups" => m.get("backrest").cloned(),
-        "photos" => m.get("immich").cloned(),
-        _ => None,
-    });
-    match (name, cfg) {
-        ("backups", Some(c)) if c.enabled && !c.url.trim().is_empty() => match run_backrest(client, &c).await {
-            Ok(s) => (s, false),
-            Err(e) => (format!("Error: {e}"), true),
-        },
-        ("photos", Some(c)) if c.enabled && !c.url.trim().is_empty() => match run_immich(client, &c, args).await {
-            Ok(s) => (s, false),
-            Err(e) => (format!("Error: {e}"), true),
-        },
-        _ => (format!("Tool '{name}' is not enabled in casper Settings → Integrations."), true),
+    approved: impl Future<Output = bool>,
+) -> Value {
+    let of = match name {
+        "backups" => "backrest",
+        "photos" => "immich",
+        "web_search" => "brave",
+        n if n.starts_with("swiggy_") => "swiggy",
+        _ => "",
+    };
+    let accounts = if matches!(name, "emails" | "email") { server.accounts() } else { vec![] };
+    let said = match (of, server.ready(of)) {
+        _ if !accounts.is_empty() => mail::call(&accounts, name, args).await,
+        ("backrest", Some(c)) => run_backrest(client, &c).await,
+        ("immich", Some(c)) => run_immich(client, &c, args).await,
+        ("brave", Some(c)) => run_brave(client, &c, args).await,
+        ("swiggy", Some(_)) if !approved.await => {
+            Err("The user didn't approve this, so nothing was done. Don't try it again unless they ask you to.".into())
+        }
+        ("swiggy", Some(c)) => {
+            let (home, secret) = server.swiggy(client, c).await;
+            match swiggy::call(client, &home, &secret, name, args).await {
+                Ok(result) => return result,
+                Err(e) => Err(e),
+            }
+        }
+        _ => Err(format!("Tool '{name}' is not enabled in casper Settings → Integrations.")),
+    };
+    let (text, failed) = said.map_or_else(|e| (format!("Error: {e}"), true), |s| (s, false));
+    json!({ "content": [{ "type": "text", "text": text }], "isError": failed })
+}
+
+// ---- Brave Search ----
+
+async fn run_brave(client: &reqwest::Client, cfg: &IntegrationConfig, args: &Value) -> Result<String, String> {
+    let query = args["query"].as_str().map(str::trim).filter(|q| !q.is_empty()).ok_or("Provide a query.")?;
+    let home = if cfg.url.is_empty() { "https://api.search.brave.com" } else { &cfg.url };
+    // Unlike its plain search, this has text from the pages. Both cost the same.
+    let mut body = json!({ "q": query });
+    if let Some(f) = args["freshness"].as_str().filter(|f| !f.is_empty()) {
+        body["freshness"] = f.into();
     }
+    let req = client.post(format!("{home}/res/v1/llm/context")).json(&body);
+    let req = req.header("X-Subscription-Token", cfg.secret.as_deref().unwrap_or_default());
+    let res = req.send().await.map_err(|e| format!("Couldn't reach Brave: {e}"))?;
+    let status = res.status();
+    let found: Value = res.json().await.map_err(|e| format!("Invalid response from Brave ({status}): {e}"))?;
+    if !status.is_success() {
+        let why = found["error"]["detail"].as_str().or(found["error"]["code"].as_str()).unwrap_or_default();
+        return Err(format!("Brave answered {status}. {why}"));
+    }
+    let pages = found["grounding"]["generic"].as_array().into_iter().flatten().map(|p| {
+        let url = p["url"].as_str().unwrap_or_default();
+        let age = found["sources"][url]["age"][1].as_str().map(|d| format!(" ({d})")).unwrap_or_default();
+        let parts: Vec<_> = p["snippets"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        format!("## {}{age}\n{url}\n{}", p["title"].as_str().unwrap_or_default(), parts.join("\n…\n"))
+    });
+    let pages: Vec<_> = pages.collect();
+    Ok(if pages.is_empty() { "Nothing found.".into() } else { pages.join("\n\n") })
 }
 
 // ---- Backrest (read-only) ----
@@ -349,9 +703,6 @@ async fn backrest_post(client: &reqwest::Client, cfg: &IntegrationConfig, method
 }
 
 async fn test_backrest(client: &reqwest::Client, cfg: &IntegrationConfig) -> Result<String, String> {
-    if cfg.url.trim().is_empty() {
-        return Err("Enter Backrest's URL first.".into());
-    }
     let dash = backrest_post(client, cfg, "GetSummaryDashboard", json!({})).await?;
     let count = dash["planSummaries"].as_array().map_or(0, Vec::len);
     Ok(format!("Connected — {count} backup {}.", if count == 1 { "plan" } else { "plans" }))
@@ -484,9 +835,6 @@ async fn immich_req(
 }
 
 async fn test_immich(client: &reqwest::Client, cfg: &IntegrationConfig) -> Result<String, String> {
-    if cfg.url.trim().is_empty() {
-        return Err("Enter Immich's URL first.".into());
-    }
     let res = immich_req(client, cfg, "/people?size=1000&withHidden=false", None).await?;
     let named = res["people"]
         .as_array()

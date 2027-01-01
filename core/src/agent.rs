@@ -43,7 +43,7 @@ pub trait Agent: Send {
 /// Part of the error when the saved session is gone, so resuming can never work.
 pub const SESSION_LOST: &str = "No conversation found";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     Claude,
@@ -78,36 +78,15 @@ const OPENCODE_CONFIG: &str = r#"{"permission":{"*":"ask","read":{"*":"allow","*
 /// workspace without asking, and the only thing that changes that is a rule in this folder's `settings.json`.
 const ANTIGRAVITY_DATA: &str = "casper";
 
-fn opencode_config(mcp: Option<(&str, &str)>) -> String {
-    let Some((url, token)) = mcp else {
-        return OPENCODE_CONFIG.to_string();
-    };
-    let mut v: Value = serde_json::from_str(OPENCODE_CONFIG).unwrap_or_else(|_| json!({}));
-    v["mcp"] = json!({
-        "casper": {
-            "type": "remote",
-            "url": url,
-            "headers": { "Authorization": format!("Bearer {token}") }
-        }
-    });
-    v.to_string()
-}
-
-fn antigravity_asks(mcp: Option<(&str, &str)>) -> Result<(), String> {
+fn antigravity_asks() -> Result<(), String> {
     let dir = std::env::home_dir().ok_or("There's no home folder.")?.join(".gemini").join(ANTIGRAVITY_DATA);
     let file = dir.join("settings.json");
     let mut settings: Value =
         std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or(json!({}));
     let permissions = json!({ "ask": ["write_file(*)"] });
     settings["permissions"] = permissions;
-    if let Some((url, token)) = mcp {
-        settings["mcpServers"] = json!({
-            "casper": {
-                "httpUrl": url,
-                "headers": { "Authorization": format!("Bearer {token}") }
-            }
-        });
-    } else if let Some(obj) = settings.as_object_mut() {
+    // All threads share this file, so casper's server goes in with each session instead.
+    if let Some(obj) = settings.as_object_mut() {
         obj.remove("mcpServers");
     }
     std::fs::create_dir_all(&dir)
@@ -214,89 +193,59 @@ impl Provider {
         match self {
             Self::Claude => {}
             Self::OpenCode => drop(cmd.env("OPENCODE_CONFIG_CONTENT", OPENCODE_CONFIG)),
-            Self::Antigravity => antigravity_asks(None)?,
+            Self::Antigravity => antigravity_asks()?,
         }
         own_session(&mut cmd);
         Ok(cmd)
     }
 
-    /// The arguments that start a conversation, and the adapter that holds it.
-    pub fn agent(self, folder: &str, model: &str, session: Option<&str>) -> (Vec<String>, Box<dyn Agent>) {
+    /// The arguments that start a conversation, and the adapter that holds it. `mcp` is the address of casper's MCP server
+    /// and the thread's token for it.
+    pub fn agent(
+        self,
+        folder: &str,
+        model: &str,
+        session: Option<&str>,
+        mcp: Option<(&str, &str)>,
+    ) -> (Vec<String>, Box<dyn Agent>) {
         match self {
-            Self::Claude => (claude::args(model, session), Box::new(claude::Claude)),
-            Self::OpenCode => (vec!["acp".into()], Box::new(Acp::new(self, folder, model, session))),
+            Self::Claude => (claude::args(model, session, mcp), Box::new(claude::Claude)),
+            Self::OpenCode => (vec!["acp".into()], Box::new(Acp::new(self, folder, model, session, mcp))),
             Self::Antigravity => {
                 let args = ["acp", "--app-data-dir", ANTIGRAVITY_DATA].map(String::from).into();
-                (args, Box::new(Acp::new(self, folder, model, session)))
+                (args, Box::new(Acp::new(self, folder, model, session, mcp)))
             }
         }
     }
 
-    /// The CLI's arguments, with casper's MCP server, as its address and token, for the one that gets it there.
-    fn with_mcp(self, args: &[String], mcp: Option<(&str, &str)>) -> Vec<String> {
-        let mut all = args.to_vec();
-        if self == Self::Claude
-            && let Some((url, token)) = mcp
-        {
-            let cfg = json!({
-                "mcpServers": {
-                    "casper": {
-                        "type": "http",
-                        "url": url,
-                        "headers": { "Authorization": format!("Bearer {token}") }
-                    }
-                }
-            });
-            all.push("--mcp-config".into());
-            all.push(cfg.to_string());
-        }
-        all
-    }
-
     /// The CLI, ready to run here inside `folder`.
-    pub fn command_in(
-        self,
-        path: &str,
-        folder: &str,
-        args: &[String],
-        mcp: Option<(&str, &str)>,
-    ) -> Result<Command, String> {
+    pub fn command_in(self, path: &str, folder: &str, args: &[String]) -> Result<Command, String> {
         let mut cmd = self.command(path)?;
         match self {
             Self::Claude => {}
-            Self::OpenCode => drop(cmd.env("OPENCODE_CONFIG_CONTENT", opencode_config(mcp))),
-            Self::Antigravity => antigravity_asks(mcp)?,
+            Self::OpenCode => drop(cmd.env("OPENCODE_CONFIG_CONTENT", OPENCODE_CONFIG)),
+            Self::Antigravity => antigravity_asks()?,
         }
-        cmd.args(self.with_mcp(args, mcp)).current_dir(folder);
+        cmd.args(args).current_dir(folder);
         Ok(cmd)
     }
 
     /// The shell command that runs the CLI inside `folder` on another machine.
-    pub fn remote_script(self, folder: &str, args: &[String], mcp: Option<(&str, &str)>) -> String {
-        let oc_cfg = opencode_config(mcp);
+    pub fn remote_script(self, folder: &str, args: &[String]) -> String {
         let mut env: Vec<(&str, &str)> = vec![];
         let mut pre = String::new();
         match self {
             Self::Claude => {}
-            Self::OpenCode => env.push(("OPENCODE_CONFIG_CONTENT", &oc_cfg)),
+            Self::OpenCode => env.push(("OPENCODE_CONFIG_CONTENT", OPENCODE_CONFIG)),
             Self::Antigravity => {
-                let mut settings = json!({ "permissions": { "ask": ["write_file(*)"] } });
-                if let Some((url, token)) = mcp {
-                    settings["mcpServers"] = json!({
-                        "casper": {
-                            "httpUrl": url,
-                            "headers": { "Authorization": format!("Bearer {token}") }
-                        }
-                    });
-                }
+                let settings = json!({ "permissions": { "ask": ["write_file(*)"] } });
                 pre = format!(
                     r#"mkdir -p "$HOME/.gemini/{ANTIGRAVITY_DATA}"; printf '%s' {} > "$HOME/.gemini/{ANTIGRAVITY_DATA}/settings.json"; "#,
                     machines::shell_quote(&settings.to_string())
                 );
             }
         }
-        let args = self.with_mcp(args, mcp);
-        format!("{pre}{}", machines::remote_exec_script(Some(folder), &env, self.bin(), &args))
+        format!("{pre}{}", machines::remote_exec_script(Some(folder), &env, self.bin(), args))
     }
 
     /// Asks the CLI on `machine` for its version and models.
@@ -334,7 +283,7 @@ impl Provider {
         match models {
             Ok(m) if m.is_empty() => info.problem = Some(self.sign_in()),
             Ok(m) => info.models = m,
-            Err(e) => info.problem = Some(e),
+            Err(e) => info.problem = Some(if self.signed_out(&e) { self.sign_in() } else { e }),
         }
         info
     }
@@ -402,11 +351,7 @@ impl Provider {
         cmd.stdin(Stdio::null()).kill_on_drop(true);
         let out = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await;
         let out = out.map_err(|_| format!("{} didn't answer.", self.name()))?.map_err(|e| e.to_string())?;
-        if out.status.success() {
-            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
-        }
-        let said = String::from_utf8_lossy(&out.stderr);
-        Err(said.trim().lines().last().filter(|l| !l.is_empty()).unwrap_or("It stopped with an error.").into())
+        printed(out)
     }
 
     /// Asks the CLI for its version and models. Takes a few seconds.
@@ -425,7 +370,7 @@ impl Provider {
         match models {
             Ok(m) if m.is_empty() => info.problem = Some(self.sign_in()),
             Ok(m) => info.models = m,
-            Err(e) => info.problem = Some(e),
+            Err(e) => info.problem = Some(if self.signed_out(&e) { self.sign_in() } else { e }),
         }
         info
     }
@@ -437,13 +382,16 @@ impl Provider {
         }
     }
 
+    /// What's said when it isn't signed in.
     pub fn sign_in(self) -> String {
-        let how = match self {
-            Self::Claude => "claude auth login",
-            Self::OpenCode => "opencode auth login",
-            Self::Antigravity => "agy login",
-        };
-        format!("Not signed in. Run {how} in a terminal.")
+        format!("{} isn't signed in.", self.name())
+    }
+
+    /// Whether a problem the CLI had goes away by signing in.
+    pub fn signed_out(self, problem: &str) -> bool {
+        let signs = ["isn't signed in", "failed to authenticate", "not logged in", "please sign in", "auth login", "run /login"];
+        let problem = problem.to_lowercase();
+        signs.iter().any(|s| problem.contains(s))
     }
 
     async fn models(self, path: &str) -> Result<Vec<Model>, String> {
@@ -499,12 +447,18 @@ impl Provider {
         cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
         let out = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await;
         let out = out.map_err(|_| format!("{} didn't answer.", self.name()))?.map_err(|e| e.to_string())?;
-        if out.status.success() {
-            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
-        }
-        let said = String::from_utf8_lossy(&out.stderr);
-        Err(said.trim().lines().last().filter(|l| !l.is_empty()).unwrap_or("It stopped with an error.").into())
+        printed(out)
     }
+}
+
+/// What a command printed, or why it failed. JSON counts in any case: Claude Code says that it's signed out with an error.
+fn printed(out: std::process::Output) -> Result<String, String> {
+    let said = String::from_utf8_lossy(&out.stdout);
+    if out.status.success() || said.trim_start().starts_with('{') {
+        return Ok(said.into_owned());
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    Err(said.trim().lines().last().filter(|l| !l.is_empty()).unwrap_or("It stopped with an error.").into())
 }
 
 /// Puts the child in its own session, so its whole process group can be signalled and it never touches our terminal.

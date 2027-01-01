@@ -1,10 +1,10 @@
 //! The pages of Settings.
 use super::machine_form::MachineForm;
 use super::picker::{ModelPicker, Models, machine_picker};
-use super::{button, item, machine_icon, off, online_dot, provider_icon};
+use super::{button, item, logo, machine_icon, off, online_dot, provider_icon, set_up};
 use crate::mentions::{choices, name_of};
 use crate::prefs::{Density, Prefs, Theme};
-use crate::state::{Page, State, short};
+use crate::state::{Page, Setup, State, short};
 use crate::theme::Palette;
 use casper_core::agent::Provider;
 use casper_core::machines::MachineStatus;
@@ -14,11 +14,9 @@ use gpui_kit::component::button::{ButtonVariants, Toggle, ToggleGroup};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::SelectEvent;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
-use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CLIS: [Provider; 3] = Provider::ALL;
@@ -32,13 +30,14 @@ pub struct Settings {
     /// The page that was drawn last.
     page: Option<Page>,
     problem: Option<SharedString>,
-    installing: Vec<(i64, Provider)>,
     /// The machine whose Remove was clicked once.
     confirming: Option<i64>,
     start: ModelPicker,
     /// The CLI whose path is being changed, and what's typed for it.
     program: Option<(Provider, Entity<InputState>, Subscription)>,
     integrations: Vec<Integration>,
+    /// Waits for a sign-in with the browser.
+    signing_in: Option<Task<()>>,
 }
 
 /// An integration, and what's typed for it.
@@ -51,6 +50,8 @@ struct Integration {
     /// Whether its fields show.
     open: bool,
     busy: bool,
+    /// Its remove button was clicked once.
+    removing: bool,
     said: Option<Result<SharedString, SharedString>>,
 }
 
@@ -89,8 +90,9 @@ impl Settings {
             this.set(cx, |p| p.start = model);
         })
         .detach();
-        let (installing, integrations) = (vec![], vec![]);
-        Self { state, page: None, problem: None, installing, confirming: None, start, program: None, integrations }
+        let integrations = vec![];
+        let (page, problem, confirming, program, signing_in) = (None, None, None, None, None);
+        Self { state, page, problem, confirming, start, program, integrations, signing_in }
     }
 
     fn update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -135,20 +137,24 @@ impl Settings {
 
     // ---- Appearance ----
 
-    /// A few choices next to each other.
+    /// A few choices next to each other. One with an icon has its name in a tooltip.
     fn segments<T: Copy + PartialEq + 'static>(
         &self,
         name: &'static str,
-        options: &[(T, &'static str)],
+        options: &[(T, &'static str, Option<Icon>)],
         now: T,
         set: fn(&mut Prefs, T),
         cx: &Context<Self>,
     ) -> impl IntoElement + use<T> {
         let values: Vec<T> = options.iter().map(|o| o.0).collect();
         let t = cx.theme();
-        let toggles = options.iter().map(|(value, label)| {
+        let toggles = options.iter().map(|(value, label, icon)| {
             let on = *value == now;
-            let toggle = Toggle::new(*label).label(*label).cursor_pointer().checked(on).px_2p5().border_1();
+            let toggle = match icon {
+                Some(icon) => Toggle::new(*label).icon(icon.clone()).tooltip(*label),
+                None => Toggle::new(*label).label(*label),
+            };
+            let toggle = toggle.cursor_pointer().checked(on).px_2p5().border_1();
             let (line, text) = if on { (t.input, t.foreground) } else { (transparent_black(), t.muted_foreground) };
             toggle.border_color(line).text_color(text).when(on, |b| b.bg(t.popover))
         });
@@ -171,10 +177,16 @@ impl Settings {
     }
 
     fn appearance(&self, p: &Prefs, cx: &Context<Self>) -> Div {
-        let theme = [(Theme::Light, "Light"), (Theme::Dark, "Dark"), (Theme::System, "System")];
+        let theme = [
+            (Theme::Light, "Light", Some(IconName::Sun.into())),
+            (Theme::Dark, "Dark", Some(IconName::Moon.into())),
+            // The kit has one too, but leaves it out of the icons it bundles.
+            (Theme::System, "System", Some(machine_icon("computer"))),
+        ];
         let theme = self.segments("Theme", &theme, p.theme, |p, v| p.theme = v, cx);
-        let size = self.segments("Message size", &[(13, "13"), (14, "14"), (16, "16")], p.size, |p, v| p.size = v, cx);
-        let density = [(Density::Compact, "Compact"), (Density::Comfortable, "Comfortable")];
+        let size = [(13, "13", None), (14, "14", None), (16, "16", None)];
+        let size = self.segments("Message size", &size, p.size, |p, v| p.size = v, cx);
+        let density = [(Density::Compact, "Compact", None), (Density::Comfortable, "Comfortable", None)];
         let density = self.segments("Thread list", &density, p.density, |p, v| p.density = v, cx);
         let about = "Comfortable puts the machine and folder on their own line.";
         v_flex()
@@ -219,25 +231,6 @@ impl Settings {
 
     // ---- Machines ----
 
-    fn install(&mut self, id: i64, cli: Provider, cx: &mut Context<Self>) {
-        if self.installing.contains(&(id, cli)) {
-            return;
-        }
-        self.installing.push((id, cli));
-        self.problem = None;
-        let installed = self.state.update(cx, |s, cx| s.install(id, cli, cx));
-        cx.spawn(async move |this, cx| {
-            let problem = installed.await.err().map(SharedString::from);
-            this.update(cx, |this, cx| {
-                this.installing.retain(|i| *i != (id, cli));
-                this.problem = problem;
-                cx.notify();
-            })
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn remove(&mut self, id: i64, cx: &mut Context<Self>) {
         if self.confirming.take() == Some(id) {
             let deleted = self.state.update(cx, |s, cx| s.delete_machine(id, cx));
@@ -250,6 +243,7 @@ impl Settings {
 
     fn machine(&self, m: &MachineStatus, asking: bool, narrow: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let (id, muted) = (m.machine.id, cx.theme().muted_foreground);
+        let setups = &self.state.read(cx).setups;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let state = if m.online { "Online" } else { "Offline" };
         let here = m.machine.is_local.then(|| {
@@ -264,17 +258,17 @@ impl Settings {
             .children(here);
         let stats = div().pl(px(15.)).truncate().text_size(px(12.)).text_color(muted).child(stats(m, asking, now));
         let clis = CLIS.map(|cli| {
-            let found = m.providers.iter().any(|p| p.id == cli && p.path.is_some());
+            let found = m.providers.iter().find(|p| p.id == cli && p.path.is_some());
+            let signed_out = found.and_then(|p| p.problem.as_ref()).is_some_and(|p| cli.signed_out(p));
+            let busy = matches!(setups.get(&(id, cli)), Some(Setup::Working | Setup::Browser(_)));
             let says = |label: &'static str| div().id(cli.id()).role(Role::Image).aria_label(label);
-            let cell = if self.installing.contains(&(id, cli)) {
-                says("Installing").child(Spinner::new().small()).into_any_element()
-            } else if found {
+            let cell = if busy || m.online && signed_out {
+                set_up(&self.state, id, cli, "Sign in", None, cx)
+            } else if found.is_some() {
                 let colour = if m.online { cx.theme().success } else { Palette::of(cx).faint };
                 says("Installed").child(Icon::new(IconName::Check).size_4().text_color(colour)).into_any_element()
             } else if m.online && !m.providers.is_empty() {
-                let install = button(cli.id()).outline().xsmall().label("Install");
-                let install = install.accessibility_label(format!("Install {} on {}", cli.name(), m.machine.name));
-                install.on_click(cx.listener(move |this, _, _, cx| this.install(id, cli, cx))).into_any_element()
+                set_up(&self.state, id, cli, "Install", None, cx)
             } else {
                 says("Not installed").text_color(muted).child("–").into_any_element()
             };
@@ -282,6 +276,14 @@ impl Settings {
             let column = h_flex().w(COLUMN).flex_shrink_0().gap_1p5().when(!narrow, |d| d.justify_center());
             column.children(icon).child(cell)
         });
+        let failed = CLIS.into_iter().filter_map(|cli| match setups.get(&(id, cli)) {
+            Some(Setup::Failed(e)) => Some(e.clone()),
+            Some(Setup::Browser(_)) => Some(format!("Sign in to {} with your browser.", cli.name())),
+            _ => None,
+        });
+        let failed: Vec<_> = failed
+            .map(|e| div().pl(px(15.)).text_size(px(12.)).text_color(muted).child(e))
+            .collect();
         let sure = self.confirming == Some(id);
         let machine = m.machine.clone();
         let edit = button("edit").ghost().small().label("Edit");
@@ -309,7 +311,7 @@ impl Settings {
                 }
             }))
             .map(|d| {
-                let about = v_flex().flex_1().min_w_0().child(name).child(stats);
+                let about = v_flex().flex_1().min_w_0().child(name).child(stats).children(failed);
                 let [below, beside] = if narrow { [Some(clis), None] } else { [None, Some(clis)] };
                 let below = below.map(|clis| h_flex().pl(px(15.)).pt_2().children(clis));
                 let about = about.when(narrow, |d| d.py_3()).children(below);
@@ -408,6 +410,7 @@ impl Settings {
                 None if p.models.len() == 1 => ("1 model".into(), muted),
                 None => (format!("{} models", p.models.len()), muted),
             };
+            let signed_out = p.problem.as_ref().is_some_and(|p| id.signed_out(p));
             let version = div().text_size(px(12.)).text_color(muted).children(p.version.clone());
             let name = h_flex().gap_1p5().text_size(px(14.)).child(p.name.clone()).child(version);
             let about = div().text_size(px(12.)).text_color(colour).child(about);
@@ -444,6 +447,9 @@ impl Settings {
                 .gap_3()
                 .child(provider_icon(id, cx).size_4())
                 .child(v_flex().flex_1().min_w(px(170.)).child(name).child(about))
+                .children(s.local().filter(|_| signed_out).map(|m| {
+                    set_up(&self.state, m.machine.id, id, "Sign in", None, cx)
+                }))
                 .children(shown)
                 .child(edit)
                 .child(switch);
@@ -478,14 +484,24 @@ impl Settings {
             return;
         }
         let typed = |input: &Entity<InputState>, cx: &App| input.read(cx).value().trim().to_string();
-        if on && typed(&i.url, cx).is_empty() {
-            (i.open, i.said) = (true, Some(Err("Enter its address first.".into())));
-            i.url.update(cx, |u, cx| u.focus(window, cx));
+        i.removing = false;
+        let (kind, id, secret) = (i.info.kind, i.info.id.clone(), Some(typed(&i.secret, cx)).filter(|s| !s.is_empty()));
+        let info = IntegrationInfo { enabled: on, url: typed(&i.url, cx), user: typed(&i.user, cx), ..i.info.clone() };
+        if on && let Some(missing) = kind.missing(&info.url, &info.user, i.info.has_secret || secret.is_some()) {
+            i.open = true;
+            if kind.sign_in {
+                return self.sign_in(n, cx);
+            }
+            i.said = Some(Err(format!("This is missing: {missing}.").into()));
+            let field = match missing {
+                "address" => &i.url,
+                m if kind.user.as_ref().is_some_and(|u| u.label == m) => &i.user,
+                _ => &i.secret,
+            };
+            field.update(cx, |f, cx| f.focus(window, cx));
             return cx.notify();
         }
         (i.busy, i.said) = (true, None);
-        let (id, secret) = (i.info.id.clone(), Some(typed(&i.secret, cx)).filter(|s| !s.is_empty()));
-        let info = IntegrationInfo { enabled: on, url: typed(&i.url, cx), user: typed(&i.user, cx), ..i.info.clone() };
         let saved = self.state.read(cx).save_integration(info, secret);
         let state = self.state.clone();
         cx.notify();
@@ -522,38 +538,122 @@ impl Settings {
         .detach();
     }
 
+    /// Adds another one after the `n`th, for the user to fill in.
+    fn add(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = self.integrations[n].info.kind;
+        let taken = |id: &String| self.integrations.iter().any(|i| i.info.id == *id);
+        let id = (2..).map(|k| format!("{}:{k}", kind.id)).find(|id| !taken(id)).unwrap_or_default();
+        let mut new = Integration::new(IntegrationInfo::new(kind, id), window, cx);
+        new.open = true;
+        new.url.update(cx, |f, cx| f.focus(window, cx));
+        self.integrations.insert(n + 1, new);
+        cx.notify();
+    }
+
+    /// Removes one of several on the second click, as its password goes too.
+    fn disconnect(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let i = &mut self.integrations[n];
+        if !std::mem::replace(&mut i.removing, true) {
+            return cx.notify();
+        }
+        let (id, removed) = (i.info.id.clone(), self.state.read(cx).delete_integration(i.info.id.clone()));
+        cx.spawn_in(window, async move |this, cx| {
+            let removed = removed.await;
+            this.update(cx, |this, cx| {
+                match removed {
+                    Ok(()) => this.integrations.retain(|i| i.info.id != id),
+                    Err(e) => this.problem = Some(e.into()),
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
+    /// Signs in with the browser. It can be asked for again, as that page may have been closed.
+    fn sign_in(&mut self, n: usize, cx: &mut Context<Self>) {
+        let i = &mut self.integrations[n];
+        let id = i.info.kind.id;
+        i.said = Some(Ok("Waiting for you to sign in with your browser…".into()));
+        let signed_in = self.state.update(cx, |s, cx| s.sign_in(id, cx));
+        self.signing_in = Some(cx.spawn(async move |this, cx| {
+            let signed_in = signed_in.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(i) = this.integrations.iter_mut().find(|i| i.info.kind.id == id) else { return };
+                i.said = Some(match signed_in {
+                    Ok(info) => {
+                        i.info = info;
+                        Ok("Signed in.".into())
+                    }
+                    Err(e) => Err(e.into()),
+                });
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn integration(&self, n: usize, i: &Integration, cx: &Context<Self>) -> impl IntoElement + use<> {
         let (info, muted) = (&i.info, cx.theme().muted_foreground);
-        let backrest = info.id == "backrest";
+        let kind = info.kind;
         let field = |label: &'static str, input: &Entity<InputState>| {
             let label_ = div().text_size(px(12.)).text_color(muted).child(label);
             v_flex().flex_1().min_w_0().gap_1().child(label_).child(Input::new(input).small().aria_label(label))
         };
-        let user = backrest.then(|| field("Username (optional)", &i.user));
-        let secret = field(if backrest { "Password (optional)" } else { "API key" }, &i.secret);
+        let user = kind.user.as_ref().map(|u| field(u.label, &i.user));
+        let secret = (!kind.sign_in).then(|| field(kind.secret.label, &i.secret));
         let enabled = info.enabled;
-        let address = if info.url.is_empty() { "Not set up".into() } else { info.url.clone() };
+        let missing = kind.missing(&info.url, &info.user, info.has_secret);
+        let several = kind.several();
+        let address = match missing {
+            Some(_) => "Not set up".into(),
+            None if several => info.user.clone(),
+            None if info.url.is_empty() => if kind.sign_in { "Signed in".into() } else { "Key saved".into() },
+            None => info.url.clone(),
+        };
         let chevron = if i.open { IconName::ChevronDown } else { IconName::ChevronRight };
         let id = |part: &str| SharedString::from(format!("{part}-{}", info.id));
-        let head = item(id("fields"), format!("{}, {address}", info.name), false, cx)
+        let head = item(id("fields"), format!("{}, {address}", kind.name), false, cx)
             .aria_expanded(i.open)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.integrations[n].open = !this.integrations[n].open;
                 cx.notify();
             }))
             .child(Icon::new(chevron).size(px(14.)).flex_shrink_0())
-            .child(div().flex_shrink_0().text_size(px(14.)).text_color(cx.theme().foreground).child(info.name.clone()))
+            .child(div().flex_shrink_0().text_size(px(14.)).text_color(cx.theme().foreground).child(kind.name))
             .child(div().min_w_0().truncate().text_size(px(12.)).child(address));
         let switch = Switch::new(id("enabled")).color(cx.theme().success).checked(enabled).disabled(i.busy);
-        let switch = switch.accessibility_label(format!("Enable {}", info.name));
+        let switch = switch.accessibility_label(match info.user.as_str() {
+            user if several && !user.is_empty() => format!("Enable {} {user}", kind.name),
+            _ => format!("Enable {}", kind.name),
+        });
         let switch = switch.when(!i.busy, |s| s.cursor_pointer());
         let switch = switch.on_change(cx.listener(move |this, on: &bool, window, cx| {
             this.save(n, *on, false, window, cx);
         }));
+        let sign_in = kind.sign_in.then(|| {
+            let again = if info.has_secret { "Sign in again" } else { "Sign in" };
+            let sign_in = button("sign-in").outline().small().label(again);
+            sign_in.on_click(cx.listener(move |this, _, _, cx| this.sign_in(n, cx)))
+        });
         let save = off(button("save").outline().small().label("Save"), i.busy);
         let save = save.on_click(cx.listener(move |this, _, window, cx| this.save(n, enabled, false, window, cx)));
         let test = off(button("test").ghost().small().label("Test connection"), i.busy).loading(i.busy);
         let test = test.on_click(cx.listener(move |this, _, window, cx| this.save(n, enabled, true, window, cx)));
+        let of_kind = self.integrations.iter().filter(|i| i.info.kind.id == kind.id).count();
+        let remove = (of_kind > 1).then(|| {
+            let remove = button("remove").ghost().small();
+            let remove = remove.label(if i.removing { "Click again to remove" } else { "Remove" });
+            let remove = off(remove.when(i.removing, |b| b.text_color(cx.theme().danger)), i.busy);
+            remove.on_click(cx.listener(move |this, _, window, cx| this.disconnect(n, window, cx)))
+        });
+        let last = self.integrations.get(n + 1).is_none_or(|next| next.info.kind.id != kind.id);
+        let add = (several && last && missing.is_none()).then(|| {
+            let add = button("add-another").ghost().small().icon(IconName::Plus);
+            let add = add.label(format!("Add another {} account", kind.name.to_lowercase()));
+            let add = add.on_click(cx.listener(move |this, _, window, cx| this.add(n, window, cx)));
+            h_flex().pl(px(20.)).pb_3().child(add)
+        });
         let said = i.said.clone().map(|said| {
             let (text, colour) = match said {
                 Ok(text) => (text, cx.theme().success),
@@ -570,20 +670,18 @@ impl Settings {
             .child(h_flex().h(px(48.)).gap_3().child(div().flex_1().min_w_0().child(head)).child(switch))
             .when(i.open, |d| {
                 let fields = v_flex().gap_3().pl(px(32.)).pt_1().pb_4();
-                let fields = fields.child(div().text_color(muted).child(info.description.clone()));
-                let fields = fields.child(field("Address", &i.url));
-                let fields = fields.child(h_flex().gap_3().children(user).child(secret));
-                d.child(fields.child(h_flex().gap_2().child(save).child(test).children(said)))
+                let fields = fields.child(div().text_color(muted).child(kind.description));
+                let fields = fields.children(kind.address.map(|_| field("Address", &i.url)));
+                let fields = fields.when(!kind.sign_in, |f| f.child(h_flex().gap_3().children(user).children(secret)));
+                let save = (!kind.sign_in).then_some(save);
+                d.child(fields.child(h_flex().gap_2().children(sign_in).children(save).child(test).children(remove).children(said)))
             })
+            .children(add)
     }
 
     fn about(&self, cx: &Context<Self>) -> Div {
-        static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
-            // Not the SVG, whose blurs take seconds to draw in a debug build.
-            Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../../assets/icon.png").to_vec()))
-        });
         let name = row("casper", Some("Coding agents on your own machines".into()), cx);
-        let logo = img(LOGO.clone()).size(px(64.)).flex_shrink_0();
+        let logo = div().flex_shrink_0().child(logo(px(64.)));
         let version = div().text_color(cx.theme().muted_foreground).child(env!("CARGO_PKG_VERSION"));
         let line = h_flex().gap_3().border_t_1().border_color(cx.theme().border);
         v_flex().child(line.child(logo).child(name.border_t_0())).child(row("Version", None, cx).child(version))
@@ -596,11 +694,12 @@ impl Integration {
             let value = value.to_string();
             cx.new(|cx| InputState::new(window, cx).placeholder(hint).default_value(value).masked(secret))
         };
-        let port = if info.id == "backrest" { "http://100.x.y.z:9898" } else { "http://100.x.y.z:2283" };
-        let hint = if info.has_secret { "Saved in Keychain, leave blank to keep" } else { "Enter secret" };
-        let (url, user) = (field(port, &info.url, false), field("admin", &info.user, false));
+        let kind = info.kind;
+        let hint = if info.has_secret { "Saved in Keychain, leave blank to keep" } else { kind.secret.hint };
+        let url = field(kind.address.unwrap_or_default(), &info.url, false);
+        let user = field(kind.user.as_ref().map_or("", |u| u.hint), &info.user, false);
         let secret = field(hint, "", true);
-        Self { info, url, user, secret, open: false, busy: false, said: None }
+        Self { info, url, user, secret, open: false, busy: false, removing: false, said: None }
     }
 }
 

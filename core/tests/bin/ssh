@@ -64,4 +64,5 @@ if [ -e "$HOME/down-${TARGET#*@}" ]; then
   echo "ssh: connect to host $TARGET port 22: Operation timed out" >&2
   exit 255
 fi
+export FAKE_HOST="${TARGET#*@}"
 exec /bin/sh -c ": ssh-to-${TARGET#*@}; PATH=\"$BIN_DIR:\$PATH\"; $CMD"

@@ -218,6 +218,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_integration(&self, id: &str) -> Result<()> {
+        self.0.execute("DELETE FROM integrations WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
     pub fn threads(&self) -> Result<Vec<Thread>> {
         self.0
             .prepare(&format!("SELECT {COLUMNS} FROM threads ORDER BY used DESC, id DESC"))?
@@ -294,16 +299,18 @@ impl Store {
         Ok(())
     }
 
-    /// What the user wrote in a thread, or in all but the linked ones for `None`. The last one comes first.
-    pub fn prompts(&self, thread: Option<i64>) -> Result<Vec<String>> {
+    /// What the user wrote in a thread, or for `None` in all that work in `folder` on `machine`, but the linked ones. The
+    /// last one comes first.
+    pub fn prompts(&self, thread: Option<i64>, machine: i64, folder: &str) -> Result<Vec<String>> {
         self.0
             .prepare(
                 "SELECT i.body->>'text' AS text FROM items i JOIN threads t ON t.id = i.thread
                 WHERE (i.kind = 'user' OR i.kind = 'handoff' AND NOT coalesce(i.body->>'asked', 0))
-                    AND CASE WHEN ?1 IS NULL THEN t.parent IS NULL ELSE t.id = ?1 END
+                    AND CASE WHEN ?1 IS NULL THEN t.parent IS NULL AND t.machine_id = ?2 AND t.folder = ?3
+                        ELSE t.id = ?1 END
                 GROUP BY text ORDER BY max(i.id) DESC LIMIT 100",
             )?
-            .query_map([thread], |r| r.get(0))?
+            .query_map(params![thread, machine, folder], |r| r.get(0))?
             .collect()
     }
 

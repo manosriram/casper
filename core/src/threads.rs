@@ -1,11 +1,12 @@
 //! Threads and the CLI processes behind them. Knows nothing about the UI, so tests can run it against a fake CLI.
 
 use crate::agent::{Agent, Event, Info, Provider, SESSION_LOST, own_session};
+use crate::login;
 use crate::machines::{self, MachineStatus};
-use crate::mcp::{self, IntegrationConfig, IntegrationInfo, McpServer, random_token};
+use crate::mcp::{self, Access, Ask, INTEGRATIONS, Integration, IntegrationConfig, IntegrationInfo, McpServer, random_token};
 use crate::preview::{self, PreviewTarget, Previews};
 use crate::remote::{self, News, Run};
-use crate::store::{Item, Machine, Store, Thread};
+use crate::store::{IntegrationRow, Item, Machine, Store, Thread};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::{OnceCell, mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 
 const STOP_GRACE: Duration = Duration::from_secs(8);
@@ -116,6 +117,11 @@ struct Live {
     tools: HashMap<String, Item>,
     /// Unanswered permission requests, by the CLI's request id.
     asks: HashMap<String, Item>,
+    /// Those of them that casper made itself, for a call to its MCP server. Dropped ones are denied.
+    held: HashMap<String, oneshot::Sender<bool>>,
+    /// What the user let the CLI call in this turn, so casper doesn't ask again. Each counts once.
+    approved: Vec<(String, Value)>,
+    _access: Option<Access>,
 }
 
 impl Live {
@@ -143,6 +149,15 @@ pub struct Manager {
     path: OnceCell<String>,
     mcp: OnceCell<McpServer>,
     previews: Previews,
+}
+
+/// What the ids of casper's own permission requests start with.
+const OWN: &str = "casper-";
+
+/// The name that casper's MCP server has for a tool that it only runs with an approval. CLIs put the server's before it.
+fn guarded(name: &str) -> Option<&str> {
+    let tool = name.split_once("casper")?.1.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    tool.starts_with("swiggy_").then_some(tool)
 }
 
 fn err(e: impl ToString) -> String {
@@ -197,6 +212,8 @@ impl State {
     fn finish(&mut self, id: i64, error: Option<String>) -> Res<()> {
         let Some(l) = self.live.get_mut(&id).filter(|l| l.busy) else { return Ok(()) };
         let stopped = l.stopping;
+        l.held.clear();
+        l.approved.clear();
         (l.busy, l.stopping, l.idle_since) = (false, false, Instant::now());
         let left: Vec<Item> =
             l.text.take().into_iter().chain(l.tools.drain().map(|t| t.1)).chain(l.asks.drain().map(|a| a.1)).collect();
@@ -214,7 +231,8 @@ impl State {
                 let name = self.thread(id)?.provider.name();
                 format!("{name} no longer has this conversation. Your next message starts a new one.")
             } else {
-                e
+                let cli = self.thread(id)?.provider;
+                if cli.signed_out(&e) { cli.sign_in() } else { e }
             };
             let text = missed.map_or(text.clone(), |m| format!("{text}\n{m}"));
             self.add(id, "note", false, json!({ "text": text, "error": true }))?;
@@ -501,25 +519,25 @@ impl Manager {
         }
     }
 
-    pub async fn start_mcp(&self) -> Res<McpServer> {
+    pub async fn start_mcp(self: &Arc<Self>) -> Res<McpServer> {
         self.mcp
             .get_or_try_init(|| async {
                 let rows = self.lock().store.integrations().map_err(err)?;
                 let mut initial = HashMap::new();
-                for (id, _, _) in mcp::known_integrations() {
-                    let row = rows.iter().find(|r| r.id == id);
-                    let secret = mcp::get_secret(id);
-                    initial.insert(
-                        id.to_string(),
-                        IntegrationConfig {
-                            enabled: row.is_some_and(|r| r.enabled),
-                            url: row.map(|r| r.url.clone()).unwrap_or_default(),
-                            user: row.map(|r| r.user.clone()).unwrap_or_default(),
-                            secret,
-                        },
-                    );
+                for row in rows {
+                    let secret = mcp::get_secret(&row.id);
+                    let cfg = IntegrationConfig { enabled: row.enabled, url: row.url, user: row.user, secret };
+                    initial.insert(row.id, cfg);
                 }
-                McpServer::start(initial).await
+                let (asks, mut asked) = mpsc::unbounded_channel();
+                let this = Arc::downgrade(self);
+                tokio::spawn(async move {
+                    while let Some(ask) = asked.recv().await {
+                        let Some(this) = this.upgrade() else { break };
+                        this.hold(ask);
+                    }
+                });
+                McpServer::start(initial, asks).await
             })
             .await
             .cloned()
@@ -527,34 +545,39 @@ impl Manager {
 
     pub fn integrations(&self) -> Res<Vec<IntegrationInfo>> {
         let rows = self.lock().store.integrations().map_err(err)?;
-        Ok(mcp::known_integrations()
-            .into_iter()
-            .map(|(id, name, description)| {
-                let row = rows.iter().find(|r| r.id == id);
-                IntegrationInfo {
-                    id: id.into(),
-                    name: name.into(),
-                    description: description.into(),
-                    enabled: row.is_some_and(|r| r.enabled),
-                    url: row.map(|r| r.url.clone()).unwrap_or_default(),
-                    user: row.map(|r| r.user.clone()).unwrap_or_default(),
-                    has_secret: mcp::get_secret(id).is_some(),
-                }
-            })
-            .collect())
+        let info = |kind, row: &IntegrationRow| IntegrationInfo {
+            kind,
+            id: row.id.clone(),
+            enabled: row.enabled,
+            url: row.url.clone(),
+            user: row.user.clone(),
+            has_secret: mcp::get_secret(&row.id).is_some(),
+        };
+        let all = INTEGRATIONS.iter().flat_map(|kind| {
+            let own = rows.iter().filter(|r| Integration::find(&r.id).is_ok_and(|i| i.id == kind.id));
+            let own: Vec<_> = own.map(|r| info(kind, r)).collect();
+            if own.is_empty() { vec![IntegrationInfo::new(kind, kind.id.into())] } else { own }
+        });
+        Ok(all.collect())
+    }
+
+    /// Forgets one of several, with its password.
+    pub async fn delete_integration(self: &Arc<Self>, id: &str) -> Res<()> {
+        mcp::set_secret(id, "")?;
+        self.lock().store.delete_integration(id).map_err(err)?;
+        self.start_mcp().await?.remove_config(id);
+        Ok(())
     }
 
     pub async fn save_integration(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         enabled: bool,
         url: &str,
         user: &str,
         secret: Option<String>,
     ) -> Res<IntegrationInfo> {
-        if !mcp::known_integrations().iter().any(|(k, _, _)| *k == id) {
-            return Err(format!("Unknown integration: {id}"));
-        }
+        let kind = Integration::find(id)?;
         let url = url.trim().trim_end_matches('/');
         let user = user.trim();
         self.lock().store.save_integration(id, enabled, url, user).map_err(err)?;
@@ -572,11 +595,9 @@ impl Manager {
                 IntegrationConfig { enabled, url: url.into(), user: user.into(), secret: stored_secret.clone() },
             );
         }
-        let (_, name, description) = mcp::known_integrations().into_iter().find(|(k, _, _)| *k == id).unwrap();
         Ok(IntegrationInfo {
+            kind,
             id: id.into(),
-            name: name.into(),
-            description: description.into(),
             enabled,
             url: url.into(),
             user: user.into(),
@@ -584,7 +605,13 @@ impl Manager {
         })
     }
 
-    pub async fn test_integration(&self, id: &str) -> Res<String> {
+    /// Signs in with the browser, where `open` gets the page to show, and switches the integration on.
+    pub async fn sign_in(self: &Arc<Self>, id: &str, open: oneshot::Sender<String>) -> Res<IntegrationInfo> {
+        let secret = self.start_mcp().await?.sign_in(id, open).await?;
+        self.save_integration(id, true, "", "", Some(secret)).await
+    }
+
+    pub async fn test_integration(self: &Arc<Self>, id: &str) -> Res<String> {
         let srv = self.start_mcp().await?;
         srv.test(id).await
     }
@@ -848,14 +875,63 @@ impl Manager {
         Ok(())
     }
 
+    /// Has the user decide on a call to casper's MCP server, unless they just did when the CLI asked.
+    fn hold(self: &Arc<Self>, ask: Ask) {
+        let Ask { thread: id, name, input, answer, gone } = ask;
+        let mut s = self.lock();
+        let Some(l) = s.live.get_mut(&id).filter(|l| !l.stopping) else { return };
+        if let Some(at) = l.approved.iter().position(|(tool, with)| *tool == name && *with == input) {
+            l.approved.swap_remove(at);
+            let _ = answer.send(true);
+            return;
+        }
+        s.generation += 1;
+        let request = format!("{OWN}{}", s.generation);
+        self.watch(&mut s, id, |s| {
+            let name = format!("mcp__casper__{name}");
+            let why = String::new();
+            let card = Event::Permission {
+                request: request.clone(),
+                tool_id: String::new(),
+                name,
+                input,
+                patch: Value::Null,
+                why,
+            };
+            report(s.handle(id, card));
+            if let Some(l) = s.live.get_mut(&id).filter(|l| l.asks.contains_key(&request)) {
+                l.held.insert(request.clone(), answer);
+            }
+        });
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _ = gone.await;
+            let mut s = this.lock();
+            if s.live.get_mut(&id).is_some_and(|l| l.held.remove(&request).is_some()) {
+                this.watch(&mut s, id, |s| report(s.handle(id, Event::PermissionGone { request })));
+            }
+        });
+    }
+
     pub fn answer(&self, id: i64, item: i64, allow: bool) -> Res<()> {
         let mut s = self.lock();
         self.watch(&mut s, id, |s| {
             let gone = || "This request is no longer waiting for an answer.".to_string();
             let l = s.live.get_mut(&id).ok_or_else(gone)?;
             let request = l.asks.iter().find(|(_, i)| i.id == item).map(|(r, _)| r.clone()).ok_or_else(gone)?;
+            let held = l.held.remove(&request);
+            if held.is_none() && request.starts_with(OWN) {
+                return Err(gone());
+            }
             let mut item = l.asks.remove(&request).ok_or_else(gone)?;
-            l.tell(|a| a.answer(&request, allow, &item.body["input"]));
+            if let Some(held) = held {
+                let _ = held.send(allow);
+            } else {
+                if allow && let Some(tool) = guarded(item.body["name"].as_str().unwrap_or_default()) {
+                    l.approved.push((tool.into(), item.body["input"].clone()));
+                }
+                l.tell(|a| a.answer(&request, allow, &item.body["input"]));
+            }
             item.body["allowed"] = allow.into();
             s.close(id, item)
         })
@@ -876,6 +952,7 @@ impl Manager {
         }
         let Some(l) = s.live.get_mut(&id).filter(|l| l.busy && !l.stopping) else { return };
         l.stopping = true;
+        l.held.clear();
         l.tell(|a| a.interrupt());
         // If it doesn't settle, end the process. The next message resumes the session.
         let (this, generation) = (self.clone(), l.generation);
@@ -1078,16 +1155,44 @@ impl Manager {
         }
     }
 
-    pub async fn install_cli(&self, machine_id: i64, provider: Provider) -> Res<MachineStatus> {
+    /// Makes a CLI ready to use: installs it if it's missing, and signs it in if it isn't. `open` gets the page to sign
+    /// in on. From a `thread` where it failed, it always signs in, as a CLI can think it still is.
+    pub async fn set_up(
+        &self,
+        machine_id: i64,
+        provider: Provider,
+        thread: Option<i64>,
+        open: oneshot::Sender<String>,
+    ) -> Res<MachineStatus> {
         let path = self.path().await;
-        let machine = self
-            .lock()
-            .store
-            .machine(machine_id)
-            .map_err(err)?
-            .ok_or_else(|| "This machine no longer exists.".to_string())?;
-        machines::install_cli(&machine, path, provider).await?;
-        self.probe_machine(machine_id).await
+        let machine = self.lock().store.machine(machine_id).map_err(err)?;
+        let machine = machine.ok_or_else(|| "This machine no longer exists.".to_string())?;
+        let signed_out = |i: &Info| i.problem.as_ref().is_some_and(|p| provider.signed_out(p));
+        let mut info = provider.probe_on(&machine, path).await;
+        if info.path.is_none() {
+            machines::install_cli(&machine, path, provider).await?;
+            info = provider.probe_on(&machine, path).await;
+        }
+        if signed_out(&info) || thread.is_some() {
+            login::sign_in(&machine, path, provider, open).await?;
+            // Those that run still have the old login.
+            let mut s = self.lock();
+            let idle: Vec<i64> = s.live.iter().filter(|(_, l)| !l.busy).map(|(id, _)| *id).collect();
+            for id in idle {
+                let t = s.thread(id)?;
+                if t.provider == provider && t.machine_id == machine_id {
+                    s.kill(id);
+                }
+            }
+        }
+        let status = self.probe_machine(machine_id).await?;
+        if status.providers.iter().any(|i| i.id == provider && signed_out(i)) {
+            return Err(format!("{} on {} still isn't signed in. Try again.", provider.name(), machine.name));
+        }
+        if let Some(id) = thread {
+            self.lock().add(id, "note", false, json!({ "text": "Signed in. Send your message again." }))?;
+        }
+        Ok(status)
     }
 
     pub async fn complete_folder_on(&self, machine_id: Option<i64>, prefix: &str) -> Vec<String> {
@@ -1122,9 +1227,9 @@ impl Manager {
         machines::resolve_remote_folder(&machine, self.path().await, &folder).await
     }
 
-    /// What the user wrote in a thread, or to start any for `None`. The last one comes first.
-    pub fn prompts(&self, thread: Option<i64>) -> Res<Vec<String>> {
-        self.lock().store.prompts(thread).map_err(err)
+    /// What the user wrote in a thread, or for `None` in all that work in `folder` on `machine`. The last one comes first.
+    pub fn prompts(&self, thread: Option<i64>, machine: i64, folder: &str) -> Res<Vec<String>> {
+        self.lock().store.prompts(thread, machine, folder).map_err(err)
     }
 
     /// What each CLI on this machine offers.
@@ -1192,26 +1297,23 @@ impl Manager {
             return Err(format!("The folder {} no longer exists.", t.folder));
         }
         let name = t.provider.name();
-        let (args, agent) = t.provider.agent(&t.folder, &t.model, t.session.as_deref());
-        let mcp_conn = self
-            .mcp
-            .get()
-            .filter(|m| m.has_enabled())
-            .map(|m| (m.url(), m.token.clone(), m.port));
-        let mcp = mcp_conn.as_ref().map(|(u, tok, _)| (u.as_str(), tok.as_str()));
+        let server = self.mcp.get().filter(|m| m.has_enabled());
+        let (url, access) = (server.map(McpServer::url), server.map(|m| m.grant(id)));
+        let mcp = url.as_deref().zip(access.as_ref().map(|a| a.token.as_str()));
+        let (args, agent) = t.provider.agent(&t.folder, &t.model, t.session.as_deref(), mcp);
         let (tx, rx) = mpsc::unbounded_channel::<Value>();
         s.generation += 1;
         let generation = s.generation;
         let (pid, run) = if machine.is_local {
-            let cmd = t.provider.command_in(path, &t.folder, &args, mcp)?;
+            let cmd = t.provider.command_in(path, &t.folder, &args)?;
             (Some(self.run_here(id, generation, cmd, rx, name)?), None)
         } else {
             let run = Run {
                 key: random_token(),
                 machine,
                 path: path.into(),
-                agent: t.provider.remote_script(&t.folder, &args, mcp),
-                port: mcp_conn.as_ref().map(|m| m.2),
+                agent: t.provider.remote_script(&t.folder, &args),
+                port: server.map(|m| m.port),
             };
             s.store.add_run(&run.key, run.machine.id).map_err(err)?;
             let this = self.clone();
@@ -1235,6 +1337,9 @@ impl Manager {
             text: None,
             tools: HashMap::new(),
             asks: HashMap::new(),
+            held: HashMap::new(),
+            approved: vec![],
+            _access: access,
         };
         live.tell(|a| a.begin());
         s.live.insert(id, live);
@@ -1568,7 +1673,88 @@ pub fn complete_folder(prefix: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{asks, shown};
+    use super::*;
+    use crate::claude::Claude;
+
+    #[tokio::test]
+    async fn casper_asks_for_what_the_cli_did_not() {
+        let file = std::env::temp_dir().join(format!("casper-hold-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let m = Manager::new(Store::open(&file).unwrap(), Some(String::new()), Box::new(|_| {}));
+        let (stdin, mut told) = mpsc::unbounded_channel();
+        let id = {
+            let mut s = m.lock();
+            let id = s.store.add_thread("t", "/", Provider::Claude, "opus", None, 1).unwrap();
+            let live = Live {
+                generation: 1,
+                pid: None,
+                run: None,
+                away: false,
+                agent: Box::new(Claude),
+                stdin,
+                busy: true,
+                stopping: false,
+                idle_since: Instant::now(),
+                text: None,
+                tools: HashMap::new(),
+                asks: HashMap::new(),
+                held: HashMap::new(),
+                approved: vec![],
+                _access: None,
+            };
+            s.live.insert(id, live);
+            id
+        };
+        let call = |n: u32| {
+            let ((answer, answered), (waits, gone)) = (oneshot::channel(), oneshot::channel());
+            m.hold(Ask { thread: id, name: "swiggy_food_order".into(), input: json!({ "n": n }), answer, gone });
+            (answered, waits)
+        };
+        let card = || m.lock().store.items(id).unwrap().into_iter().rfind(|i| i.kind == "permission").unwrap();
+
+        // The CLI asked for this one, so it goes through, but only once and only as it was shown.
+        let (name, input) = ("mcp__casper__swiggy_food_order".to_string(), json!({ "n": 1 }));
+        let (request, tool_id, why) = ("r".into(), String::new(), String::new());
+        let asked = Event::Permission { request, tool_id, name, input, patch: Value::Null, why };
+        m.lock().handle(id, asked).unwrap();
+        m.answer(id, card().id, true).unwrap();
+        assert!(told.try_recv().is_ok(), "the CLI hears it");
+        let (mut other, _waits) = call(2);
+        assert!(other.try_recv().is_err(), "another order isn't approved");
+        assert_eq!(call(1).0.try_recv(), Ok(true));
+        let (mut again, waits) = call(1);
+        assert!(again.try_recv().is_err());
+        assert_eq!(m.lock().status(id), Status::Permission);
+
+        // The agent gives up on it, and the card goes.
+        drop(waits);
+        again.await.unwrap_err();
+        let first = m.lock().store.items(id).unwrap().into_iter().find(|i| i.open).unwrap();
+        assert_eq!(first.body["input"], json!({ "n": 2 }));
+        m.answer(id, first.id, true).unwrap();
+        assert_eq!(other.await, Ok(true));
+        assert!(told.try_recv().is_err(), "the CLI didn't ask, so it isn't told");
+
+        // Stopping the turn denies what still waits.
+        let (waiting, _waits) = call(3);
+        let open = card().id;
+        m.stop(id);
+        waiting.await.unwrap_err();
+        assert!(m.answer(id, open, true).is_err());
+        m.lock().finish(id, None).unwrap();
+        assert!(!card().open);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn only_caspers_own_tools_are_guarded() {
+        for name in ["mcp__casper__swiggy_im_x", "casper_swiggy_im_x", "casper/swiggy_im_x"] {
+            assert_eq!(guarded(name), Some("swiggy_im_x"));
+        }
+        for name in ["swiggy_im_x", "mcp__other__swiggy_im_x", "mcp__casper__photos", "Bash"] {
+            assert_eq!(guarded(name), None);
+        }
+    }
 
     #[test]
     fn jobs_are_taken_out_of_what_an_agent_says() {
