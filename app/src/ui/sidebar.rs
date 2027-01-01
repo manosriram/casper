@@ -222,7 +222,7 @@ impl Sidebar {
                 let title = pilled(&said, pieces(&s.prefs, &said, Some(machine)), cx);
                 // Below it, where it runs: the machine's card, as in the title bar, and the folder.
                 let m = s.machine(machine);
-                let card = m.map(|m| machine_card("machine", &m.machine.name, &m.machine.icon, m.online && !away, cx));
+                let card = m.map(|m| machine_card("machine", &m.machine.name, &m.machine.icon, m.online && !away, cx).max_w(relative(0.65)));
                 let name = m.map_or(0, |m| m.machine.name.chars().count() + 4);
                 let folder_ = div().min_w_0().truncate().text_color(cx.theme().muted_foreground).child(folder.clone());
                 let where_ = h_flex().gap_1p5().text_size(px(12.)).children(card).child(folder_);
@@ -269,7 +269,7 @@ impl Render for Sidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.state.read(cx);
         let hide = icon_button("hide-sidebar", IconName::PanelLeftClose, "Hide sidebar", cx)
-            .tooltip("Hide sidebar (⌘B)")
+            .tooltip(shortcut!("Hide sidebar (", "B)"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |s, cx| s.set(|p| p.sidebar = false, cx));
             }));
@@ -306,9 +306,9 @@ impl Render for Sidebar {
             .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.show(None, cx))))
             .child(Icon::new(IconName::Plus).size_4())
             .child(div().flex_1().child("New Thread"))
-            .child(div().text_size(px(11.)).text_color(Palette::of(cx).faint).child("⌘N"));
+            .child(div().text_size(px(11.)).text_color(Palette::of(cx).faint).child(shortcut!("", "N")));
         let gear = icon_button("settings", IconName::Settings, "Settings", cx)
-            .tooltip("Settings (⌘,)")
+            .tooltip(shortcut!("Settings (", ",)"))
             .on_click(settings(Some(Page::General)));
         let dark = cx.theme().is_dark();
         let (icon, label) = if dark { (IconName::Sun, "Light theme") } else { (IconName::Moon, "Dark theme") };

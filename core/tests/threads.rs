@@ -679,6 +679,14 @@ async fn real(provider: Provider, model: &str) {
     assert!(said.contains("tangerine"), "{said}");
 }
 
+#[tokio::test]
+async fn missing_machines_never_suggest_local_folders() {
+    let core = launch(&folder(), None);
+    assert!(!core.m.complete_folder_on(None, "/").await.is_empty());
+    assert!(core.m.complete_folder_on(Some(i64::MAX), "/").await.is_empty());
+    assert!(core.m.find_folder(Some(i64::MAX), "/").await.is_err());
+}
+
 #[test]
 fn folder_completions() {
     use casper_core::threads::complete_folder;

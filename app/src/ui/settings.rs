@@ -40,6 +40,13 @@ pub struct Settings {
     signing_in: Option<Task<()>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Operation {
+    Save,
+    Test,
+    Remove,
+}
+
 /// An integration, and what's typed for it.
 struct Integration {
     info: IntegrationInfo,
@@ -49,7 +56,7 @@ struct Integration {
     secret: Entity<InputState>,
     /// Whether its fields show.
     open: bool,
-    busy: bool,
+    pending: Option<Operation>,
     /// Its remove button was clicked once.
     removing: bool,
     said: Option<Result<SharedString, SharedString>>,
@@ -405,7 +412,7 @@ impl Settings {
         h_flex().pl(px(28.)).pb_3().gap_2().child(field).child(browse).child(save).children(reset)
     }
 
-    fn providers(&self, s: &State, cx: &Context<Self>) -> Div {
+    fn providers(&self, s: &State, narrow: bool, cx: &Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let all = s.local().map_or(&[][..], |m| &m.providers);
         if all.is_empty() {
@@ -453,18 +460,20 @@ impl Settings {
                     }
                 });
             }));
+            let (inline, below) = if narrow { (None, shown) } else { (shown, None) };
             let line = h_flex()
                 .min_h(px(64.))
                 .gap_3()
                 .child(provider_icon(id, cx).size_4())
-                .child(v_flex().flex_1().min_w(px(170.)).child(name).child(about))
+                .child(v_flex().flex_1().min_w_0().child(name).child(about))
                 .children(s.local().filter(|_| signed_out).map(|m| {
                     set_up(&self.state, m.machine.id, id, "Sign in", None, cx)
                 }))
-                .children(shown)
+                .children(inline)
                 .child(edit)
                 .child(switch);
-            v_flex().border_t_1().border_color(cx.theme().border).child(line).children(form)
+            let below = below.map(|path| div().pl(px(28.)).pb_2().child(path));
+            v_flex().border_t_1().border_color(cx.theme().border).child(line).children(below).children(form)
         }))
     }
 
@@ -491,7 +500,7 @@ impl Settings {
     /// Saves what's typed for the `n`th integration, then tries it if asked to.
     fn save(&mut self, n: usize, on: bool, test: bool, window: &mut Window, cx: &mut Context<Self>) {
         let i = &mut self.integrations[n];
-        if i.busy {
+        if i.pending.is_some() {
             return;
         }
         let typed = |input: &Entity<InputState>, cx: &App| input.read(cx).value().trim().to_string();
@@ -512,7 +521,8 @@ impl Settings {
             field.update(cx, |f, cx| f.focus(window, cx));
             return cx.notify();
         }
-        (i.busy, i.said) = (true, None);
+        i.pending = Some(if test { Operation::Test } else { Operation::Save });
+        i.said = None;
         let saved = self.state.read(cx).save_integration(info, secret);
         let state = self.state.clone();
         cx.notify();
@@ -532,7 +542,7 @@ impl Settings {
                     }
                     Err(e) => i.said = Some(Err(e.into())),
                 }
-                i.busy = ok && test;
+                i.pending = (ok && test).then_some(Operation::Test);
                 cx.notify();
             });
             if shown.is_err() || !(ok && test) {
@@ -542,7 +552,7 @@ impl Settings {
             let _ = this.update(cx, |this, cx| {
                 let Some(n) = of(this) else { return };
                 let i = &mut this.integrations[n];
-                (i.busy, i.said) = (false, Some(said.map(SharedString::from).map_err(SharedString::from)));
+                (i.pending, i.said) = (None, Some(said.map(SharedString::from).map_err(SharedString::from)));
                 cx.notify();
             });
         })
@@ -564,16 +574,27 @@ impl Settings {
     /// Removes one of several on the second click, as its password goes too.
     fn disconnect(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
         let i = &mut self.integrations[n];
+        if i.pending.is_some() {
+            return;
+        }
         if !std::mem::replace(&mut i.removing, true) {
             return cx.notify();
         }
+        i.pending = Some(Operation::Remove);
+        cx.notify();
         let (id, removed) = (i.info.id.clone(), self.state.read(cx).delete_integration(i.info.id.clone()));
         cx.spawn_in(window, async move |this, cx| {
             let removed = removed.await;
             this.update(cx, |this, cx| {
                 match removed {
                     Ok(()) => this.integrations.retain(|i| i.info.id != id),
-                    Err(e) => this.problem = Some(e.into()),
+                    Err(e) => {
+                        if let Some(i) = this.integrations.iter_mut().find(|i| i.info.id == id) {
+                            i.pending = None;
+                            i.removing = false;
+                        }
+                        this.problem = Some(e.into());
+                    }
                 }
                 cx.notify();
             })
@@ -633,12 +654,13 @@ impl Settings {
             .child(Icon::new(chevron).size(px(14.)).flex_shrink_0())
             .child(div().flex_shrink_0().text_size(px(14.)).text_color(cx.theme().foreground).child(kind.name))
             .child(div().min_w_0().truncate().text_size(px(12.)).child(address));
-        let switch = Switch::new(id("enabled")).color(cx.theme().success).checked(enabled).disabled(i.busy);
+        let busy = i.pending.is_some();
+        let switch = Switch::new(id("enabled")).color(cx.theme().success).checked(enabled).disabled(busy);
         let switch = switch.accessibility_label(match info.user.as_str() {
             user if several && !user.is_empty() => format!("Enable {} {user}", kind.name),
             _ => format!("Enable {}", kind.name),
         });
-        let switch = switch.when(!i.busy, |s| s.cursor_pointer());
+        let switch = switch.when(!busy, |s| s.cursor_pointer());
         let switch = switch.on_change(cx.listener(move |this, on: &bool, window, cx| {
             this.save(n, *on, false, window, cx);
         }));
@@ -647,15 +669,17 @@ impl Settings {
             let sign_in = button("sign-in").outline().small().label(again);
             sign_in.on_click(cx.listener(move |this, _, _, cx| this.sign_in(n, cx)))
         });
-        let save = off(button("save").outline().small().label("Save"), i.busy);
+        let save = off(button("save").outline().small().label("Save"), busy).loading(i.pending == Some(Operation::Save));
         let save = save.on_click(cx.listener(move |this, _, window, cx| this.save(n, enabled, false, window, cx)));
-        let test = off(button("test").ghost().small().label("Test connection"), i.busy).loading(i.busy);
+        let test = off(button("test").ghost().small().label("Test connection"), busy)
+            .loading(i.pending == Some(Operation::Test));
         let test = test.on_click(cx.listener(move |this, _, window, cx| this.save(n, enabled, true, window, cx)));
         let of_kind = self.integrations.iter().filter(|i| i.info.kind.id == kind.id).count();
         let remove = (of_kind > 1).then(|| {
             let remove = button("remove").ghost().small();
             let remove = remove.label(if i.removing { "Click again to remove" } else { "Remove" });
-            let remove = off(remove.when(i.removing, |b| b.text_color(cx.theme().danger)), i.busy);
+            let remove = off(remove.when(i.removing, |b| b.text_color(cx.theme().danger)), busy);
+            let remove = remove.loading(i.pending == Some(Operation::Remove));
             remove.on_click(cx.listener(move |this, _, window, cx| this.disconnect(n, window, cx)))
         });
         let last = self.integrations.get(n + 1).is_none_or(|next| next.info.kind.id != kind.id);
@@ -685,7 +709,7 @@ impl Settings {
                 let fields = fields.children(kind.address.map(|_| field("Address", &i.url)));
                 let fields = fields.when(!kind.sign_in, |f| f.child(h_flex().gap_3().children(user).children(secret)));
                 let save = (!kind.sign_in).then_some(save);
-                d.child(fields.child(h_flex().gap_2().children(sign_in).children(save).child(test).children(remove).children(said)))
+                d.child(fields.child(h_flex().flex_wrap().gap_2().children(sign_in).children(save).child(test).children(remove).children(said)))
             })
             .children(add)
     }
@@ -710,7 +734,7 @@ impl Integration {
         let url = field(kind.address.unwrap_or_default(), &info.url, false);
         let user = field(kind.user.as_ref().map_or("", |u| u.hint), &info.user, false);
         let secret = field(hint, "", true);
-        Self { info, url, user, secret, open: false, busy: false, removing: false, said: None }
+        Self { info, url, user, secret, open: false, pending: None, removing: false, said: None }
     }
 }
 
@@ -752,7 +776,7 @@ impl Render for Settings {
             Page::Appearance => self.appearance(&s.prefs, cx),
             Page::General => self.general(s, cx),
             Page::Machines => self.machines(s, window.viewport_size().width < NARROW, cx),
-            Page::Providers => self.providers(s, cx),
+            Page::Providers => self.providers(s, window.viewport_size().width < NARROW, cx),
             Page::Integrations => {
                 let about = "casper runs a local MCP server shared by all CLIs, and tunneled over SSH to other \
                     machines. Keys stay in your Keychain.";

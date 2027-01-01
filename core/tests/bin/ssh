@@ -32,6 +32,9 @@ done
 
 # `-N -L 127.0.0.1:from:localhost:to` passes connections on until it's killed.
 if [ -n "$FORWARD" ] && [[ "$TARGET" != *offline* ]]; then
+  if [[ "$TARGET" == *stalled.example ]]; then
+    exec sleep 10
+  fi
   exec node -e '
     const net = require("net"), [on, from, host, to] = process.argv[1].split(":");
     net.createServer((a) => {

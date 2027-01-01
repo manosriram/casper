@@ -112,6 +112,7 @@ impl MachineForm {
         let short = if host.parse::<std::net::IpAddr>().is_ok() { "" } else { host.split('.').next().unwrap_or("") };
         let name = [name.as_str(), short, "machine"].into_iter().find(|n| !n.is_empty()).unwrap_or_default().into();
         let machine = Machine { name, host, user, port, icon: self.icon.clone(), ..self.was.clone() };
+        let Some(dialog) = window.active_dialog(cx) else { return };
         (self.saving, self.error) = (true, None);
         let saved = self.state.update(cx, |s, cx| s.save_machine(machine, cx));
         cx.notify();
@@ -120,7 +121,7 @@ impl MachineForm {
             this.update_in(cx, |this, window, cx| {
                 this.saving = false;
                 match saved {
-                    Ok(()) => window.close_dialog(cx),
+                    Ok(()) => window.close_dialog_by_id(dialog, cx),
                     Err(e) => this.error = Some(e.into()),
                 }
                 cx.notify();

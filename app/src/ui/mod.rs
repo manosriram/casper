@@ -1,4 +1,10 @@
 //! The window's contents, and the small pieces its parts share.
+macro_rules! shortcut {
+    ($label:literal, $key:literal) => {
+        if cfg!(target_os = "macos") { concat!($label, "⌘", $key) } else { concat!($label, "Ctrl+", $key) }
+    };
+}
+
 mod cards;
 mod composer;
 mod folder;
@@ -215,7 +221,7 @@ impl Render for Shell {
         let show = (!open).then(|| {
             let state = state.clone();
             icon_button("show-sidebar", IconName::PanelLeftOpen, "Show sidebar", cx)
-                .tooltip("Show sidebar (⌘B)")
+                .tooltip(shortcut!("Show sidebar (", "B)"))
                 .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set(|p| p.sidebar = true, cx)))
         });
         let bar = title_bar(cx.theme().background)
@@ -240,13 +246,13 @@ impl Render for Shell {
                 .cursor_pointer()
                 .tooltip(move |window, cx| Tooltip::new(folder.clone()).build(window, cx))
                 .on_click(move |_, _, cx| state.update(cx, |s, cx| s.show_settings(Some(Page::Machines), cx)));
-            card.text_size(px(12.))
+            card.max_w(px(152.)).text_size(px(12.))
         });
         // Live Preview is in the View menu and on ⌘L. The bar offers it only for a dev server the thread mentioned.
         let toggle = thread.filter(|_| !beside && preview.read(cx).found()).map(|_| {
             let preview = preview.clone();
             icon_button("toggle-preview", IconName::Globe, "Live Preview", cx)
-                .tooltip("Live Preview (⌘L)")
+                .tooltip(shortcut!("Live Preview (", "L)"))
                 .on_click(move |_, window, cx| preview.update(cx, |p, cx| p.toggle(window, cx)))
         });
         let end = h_flex().flex_shrink_0().ml_4().mr_3().gap_2().children(toggle).children(place);
@@ -399,7 +405,7 @@ fn machine_card(id: impl Into<ElementId>, name: &str, icon: &str, online: bool, 
         .bg(cx.theme().muted)
         .text_color(cx.theme().foreground)
         .child(machine_icon(icon).size_3())
-        .child(name.to_string())
+        .child(div().min_w_0().truncate().child(name.to_string()))
         .child(dot)
 }
 

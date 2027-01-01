@@ -80,7 +80,8 @@ pub fn apply(theme: prefs::Theme, system: WindowAppearance, cx: &mut App) {
         .with_paragraph_gap(rems(0.5))
         .with_heading(|_| StyleRefinement::default().text_size(px(14.)).font_weight(FontWeight(550.)))
         .with_inline_code_style(StyleRefinement::default().rounded(px(4.)).bg(code))
-        .with_code_block(boxed().bg(t.sidebar).px_3().py_2().text_size(px(12.)).line_height(px(20.)))
+        // Keep the kit’s extra top padding when a language label occupies the corner.
+        .with_code_block(boxed().bg(t.sidebar).px_3().pb_2().text_size(px(12.)).line_height(px(20.)))
         .with_table(boxed());
     let colours = move |code: &gpui_kit::base::text::CodeBlock| {
         highlight(&code.code(), &code.lang().unwrap_or_default().to_lowercase(), dark)

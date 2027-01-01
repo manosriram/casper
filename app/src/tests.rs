@@ -556,6 +556,19 @@ fn linked_threads_can_be_hidden_under_their_parent(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_folder_picker_is_reachable_at_minimum_width(cx: &mut TestAppContext) {
+    let mut c = launch(folder(), cx);
+    c.cx.simulate_window_resize(c.window, size(px(720.), px(480.)));
+    c.with(|w, _| {
+        let folder = w.find("folder").bounds();
+        assert!(folder.size.width >= px(36.), "{folder:?}");
+        assert!(folder.right() <= w.find("send").bounds().left());
+    });
+    c.click("folder");
+    c.appears("folder-picker");
+}
+
+#[gpui_kit::test]
 fn the_first_thread_starts_from_an_empty_window(cx: &mut TestAppContext) {
     let mut c = launch(folder(), cx);
     assert!(c.sees("message") && !c.sees("transcript"));
@@ -678,6 +691,7 @@ fn a_machine_is_added_and_gets_a_thread(cx: &mut TestAppContext) {
     c.appears("form-error");
     assert!(c.label("form-error").contains("already exists"));
     c.press("escape");
+    c.vanishes("host"); // The outgoing dialog stays mounted during its exit transition.
     add(&mut c, "asleep", "offline.example");
     c.press("enter");
     c.until("why it's offline", |s| find(s, "asleep").is_some_and(|m| !m.online && m.error.is_some()));
@@ -904,6 +918,17 @@ fn a_dev_server_opens_the_preview(cx: &mut TestAppContext) {
     c.with(|w, cx| w.drag(point(px(767.), px(400.)), point(px(700.), px(400.)), cx));
     assert_eq!(width(&mut c), 500.);
 
+    for (width, height, scale) in [(720., 480., 1.), (960., 600., 1.5), (1440., 900., 2.)] {
+        c.cx.simulate_window_resize(c.window, size(px(width), px(height)));
+        c.cx.simulate_window_scale_factor_change(c.window, scale);
+        c.with(|w, _| {
+            let pane = w.find("preview").bounds();
+            assert_eq!(pane.right(), px(width));
+            assert_eq!(pane.size.height, px(height));
+            assert!(w.find("close-preview").bounds().right() <= pane.right());
+        });
+    }
+
     // An old thread that mentions a server doesn't open anything.
     c.click("close-preview");
     c.command("n");
@@ -929,6 +954,9 @@ fn a_server_on_another_machine_is_reached_through_ssh(cx: &mut TestAppContext) {
     let here = core.machines().unwrap().into_iter().find(|m| m.is_local).unwrap();
     assert_eq!(get(here.id, port), Ok((false, format!("{}:{port}/x", here.name), "hi".into())));
     let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let stalled = core.add_machine("stalled", "stalled.example", "", None, "").unwrap().id;
+    let error = tokio().block_on(core.open_preview(Some(stalled), port, "")).unwrap_err();
+    assert!(error.contains("timed out"), "{error}");
     let nothing: Result<_, String> = get(here.id, free);
     assert!(nothing.unwrap_err().starts_with("Nothing is listening"));
 }

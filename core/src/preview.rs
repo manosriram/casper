@@ -70,7 +70,7 @@ impl Previews {
         {
             let mut map = self.forwards.lock().unwrap();
             if let Some(f) = map.get_mut(&(machine.id, port)) {
-                if f.child.try_wait().ok().flatten().is_none() {
+                if matches!(f.child.try_wait(), Ok(None)) {
                     return Ok(PreviewTarget {
                         url: format!("http://127.0.0.1:{}{suffix}", f.local_port),
                         display: format!("{}:{port}{suffix}", machine.name),
@@ -86,7 +86,7 @@ impl Previews {
         let mut cmd = Command::new(machines::find_ssh(path));
         cmd.env("PATH", path);
         let mut args = machines::ssh_base_args(machine);
-        let target = args.pop();
+        let target = args.pop().expect("SSH arguments end with the destination");
         args.extend([
             "-N".into(),
             "-o".into(),
@@ -94,28 +94,31 @@ impl Previews {
             "-L".into(),
             format!("127.0.0.1:{local_port}:localhost:{port}"),
         ]);
-        if let Some(t) = target {
-            args.push(t);
-        }
+        args.push(target);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::inherit())
             .kill_on_drop(true);
         own_session(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|e| format!("Couldn't start SSH port forward: {e}"))?;
 
         // Give the forward up to 2s to bind `127.0.0.1:{local_port}` or fail fast.
-        for _ in 0..20 {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("SSH port forward to {}:{} exited ({status}).", machine.name, port));
+        let ready = async {
+            loop {
+                if let Some(status) = child.try_wait().map_err(|e| format!("Couldn't check SSH port forward: {e}"))? {
+                    return Err(format!("SSH port forward to {}:{port} exited ({status}).", machine.name));
+                }
+                if tokio::net::TcpStream::connect(("127.0.0.1", local_port)).await.is_ok() {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            if tokio::net::TcpStream::connect(("127.0.0.1", local_port)).await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        };
+        tokio::time::timeout(Duration::from_secs(2), ready)
+            .await
+            .map_err(|_| format!("SSH port forward to {}:{port} timed out.", machine.name))??;
 
         self.forwards.lock().unwrap().insert((machine.id, port), Forward { local_port, child });
         Ok(PreviewTarget {

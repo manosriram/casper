@@ -77,6 +77,8 @@ impl Setup {
 }
 
 pub struct State {
+    /// Stop listening for summaries when the window state is released.
+    _summaries: Task<()>,
     core: Arc<Manager>,
     file: PathBuf,
     /// Threads to open. One task opens them in turn, so that the last one asked for stays open.
@@ -116,32 +118,32 @@ impl State {
         let (tell, mut news) = mpsc::unbounded_channel();
         let store = Store::open(&db).map_err(|e| e.to_string())?;
         let core = Manager::new(store, path, Box::new(move |s| drop(tell.send(s))));
-        let prefs = Prefs::load(&db.with_extension("json"));
+        let file = db.with_extension("json");
+        let mut prefs = Prefs::load(&file);
         core.set_auto(prefs.auto_mode);
         let threads = core.threads()?;
-        let file = db.with_extension("json");
-        let mut prefs = prefs;
         prefs.programs.iter().for_each(|(cli, file)| cli.choose(Some(file.clone())));
         if prefs.machines.is_empty() {
             prefs.machines = core.machines()?.into_iter().map(not_asked_yet).collect();
         }
         let (wanted, mut asked) = mpsc::unbounded_channel::<(i64, Updates)>();
-        let opener = core.clone();
+        let opener = Arc::downgrade(&core);
         tokio().spawn(async move {
             while let Some((id, tell)) = asked.recv().await {
+                let Some(opener) = opener.upgrade() else { break };
                 report(opener.open(id, Box::new(move |u| drop(tell.send(u)))));
             }
         });
         Ok(cx.new(|cx| {
-            cx.spawn(async move |this, cx| {
+            let summaries = cx.spawn(async move |this, cx| {
                 while let Some(s) = news.recv().await {
                     if this.update(cx, |this: &mut Self, cx| this.put(s, cx)).is_err() {
                         break;
                     }
                 }
-            })
-            .detach();
+            });
             Self {
+                _summaries: summaries,
                 core,
                 file,
                 wanted,
@@ -342,24 +344,24 @@ impl State {
         machine: i64,
         (port, path): (u16, String),
     ) -> impl Future<Output = Result<PreviewTarget, String>> + use<> {
-        self.call(move |core| async move { core.open_preview(Some(machine), port, &path).await })
+        self.query(move |core| async move { core.open_preview(Some(machine), port, &path).await })
     }
 
     /// The ports of a machine that dev servers could be on.
     pub fn ports(&self, machine: i64) -> impl Future<Output = Result<Vec<u16>, String>> + use<> {
-        self.call(move |core| async move { Ok(core.detect_ports(Some(machine)).await) })
+        self.query(move |core| async move { Ok(core.detect_ports(Some(machine)).await) })
     }
 
     /// Folders on a new thread's machine that `path` could go on to.
     pub fn complete(&self, path: String) -> impl Future<Output = Result<Vec<String>, String>> + use<> {
         let here = self.here();
-        self.call(move |core| async move { Ok(core.complete_folder_on(here, &path).await) })
+        self.query(move |core| async move { Ok(core.complete_folder_on(here, &path).await) })
     }
 
     /// The full path of a folder on a new thread's machine, if it's there.
     pub fn find_folder(&self, path: String) -> impl Future<Output = Result<String, String>> + use<> {
         let here = self.here();
-        self.call(move |core| async move { core.find_folder(here, &path).await })
+        self.query(move |core| async move { core.find_folder(here, &path).await })
     }
 
     /// The machine and folder a new thread starts in.
@@ -394,6 +396,27 @@ impl State {
     pub fn shutdown(&self) {
         let _tokio = tokio().enter();
         self.core.shutdown();
+    }
+
+    /// Superseded lookups should stop their SSH commands. Writes in call() still run to completion.
+    fn query<T, C, F>(&self, f: C) -> impl Future<Output = Result<T, String>> + use<T, C, F>
+    where
+        T: Send + 'static,
+        C: FnOnce(Arc<Manager>) -> F,
+        F: Future<Output = Result<T, String>> + Send + 'static,
+    {
+        struct Cancel(tokio::task::AbortHandle);
+        impl Drop for Cancel {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let job = tokio().spawn(f(self.core.clone()));
+        let cancel = Cancel(job.abort_handle());
+        async move {
+            let _cancel = cancel;
+            job.await.unwrap_or_else(|e| Err(e.to_string()))
+        }
     }
 
     fn call<T, C, F>(&self, f: C) -> impl Future<Output = Result<T, String>> + use<T, C, F>
@@ -669,4 +692,27 @@ pub fn short(path: &str) -> String {
 
 pub fn base(path: &str) -> &str {
     path.rsplit('/').find(|p| !p.is_empty()).unwrap_or(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui_kit::test]
+    fn dropping_a_query_stops_its_worker(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking(); // Tokio wakes the GPUI executor from a worker thread.
+        let dir = std::env::temp_dir().join(format!("casper-query-{}", std::process::id()));
+        let state = cx.update(|cx| State::open(&dir, Some(String::new()), cx).unwrap());
+        let (sender, receiver) = oneshot::channel::<()>();
+        let query = state.read_with(cx, |s, _| {
+            s.query(move |_| async move {
+                std::future::pending::<()>().await;
+                Ok(sender)
+            })
+        });
+        drop(query);
+        tokio().block_on(async {
+            assert!(tokio::time::timeout(Duration::from_secs(2), receiver).await.unwrap().is_err());
+        });
+    }
 }

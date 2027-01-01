@@ -141,7 +141,8 @@ pub fn machine_picker(
         .ghost()
         .small()
         .icon(machine_icon(now.map_or("", |m| &m.icon)))
-        .label(name.clone())
+        .max_w(px(156.))
+        .child(div().min_w_0().truncate().child(name.clone()))
         .dropdown_caret(true)
         .accessibility_label(format!("Machine: {name}"))
         .dropdown_menu(move |menu, _, _| {

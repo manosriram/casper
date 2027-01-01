@@ -614,7 +614,7 @@ impl Render for Composer {
         let folder = new.then(|| {
             let name = s.folder().map_or("Choose folder".into(), |f| short(f));
             // A long path gives way to the rest of the bar.
-            let button = button("folder").ghost().small().icon(IconName::Folder).min_w_0().flex_shrink(1.);
+            let button = button("folder").ghost().small().icon(IconName::Folder).min_w(px(36.)).flex_shrink(1.);
             let button = button.child(div().min_w_0().truncate().child(name.clone()));
             let button = button.accessibility_label(format!("Folder: {name}"));
             button.on_click(cx.listener(|this, _, window, cx| match this.folders.take() {
@@ -635,7 +635,8 @@ impl Render for Composer {
             };
             machine_picker(s, s.here(), pick)
         });
-        let bar = h_flex().gap_1().px_2().pt_1().pb_2().child(div().flex_shrink_0().child(picker));
+        let model = div().min_w_0().max_w(relative(if new { 0.34 } else { 0.60 })).child(picker);
+        let bar = h_flex().gap_1().px_2().pt_1().pb_2().child(model);
         let bar = bar.children(machine).children(folder).child(status);
         let list = self.typed.as_ref().map(|t| self.suggestions(t, cx));
         let (above, below) = if new { (None, list) } else { (list, None) };

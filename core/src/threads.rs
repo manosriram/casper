@@ -502,29 +502,23 @@ impl Manager {
         self.auto.store(on, Ordering::Relaxed);
     }
 
+    fn resolve_machine(&self, machine_id: Option<i64>) -> Res<Machine> {
+        let s = self.lock();
+        let id = machine_id.map_or_else(|| s.store.local_machine_id(), Ok).map_err(err)?;
+        s.store.machine(id).map_err(err)?.ok_or_else(|| "This machine no longer exists.".into())
+    }
+
     pub async fn open_preview(&self, machine_id: Option<i64>, port: u16, sub_path: &str) -> Res<PreviewTarget> {
         let path = self.path().await;
-        let machine = {
-            let s = self.lock();
-            let mid = match machine_id {
-                Some(id) => id,
-                None => s.store.local_machine_id().map_err(err)?,
-            };
-            s.store.machine(mid).map_err(err)?.ok_or_else(|| "This machine no longer exists.".to_string())?
-        };
+        let machine = self.resolve_machine(machine_id)?;
         self.previews.open_web(&machine, path, port, sub_path).await
     }
 
     pub async fn detect_ports(&self, machine_id: Option<i64>) -> Vec<u16> {
         let path = self.path().await;
-        let machine = {
-            let s = self.lock();
-            let mid = machine_id.or_else(|| s.store.local_machine_id().ok());
-            mid.and_then(|id| s.store.machine(id).ok().flatten())
-        };
-        match machine {
-            Some(m) => preview::detect_ports(&m, path).await,
-            None => vec![],
+        match self.resolve_machine(machine_id) {
+            Ok(m) => preview::detect_ports(&m, path).await,
+            Err(_) => vec![],
         }
     }
 
@@ -677,14 +671,7 @@ impl Manager {
         then: Vec<Target>,
         machine_id: Option<i64>,
     ) -> Res<Summary> {
-        let machine = {
-            let s = self.lock();
-            let mid = match machine_id {
-                Some(id) => id,
-                None => s.store.local_machine_id().map_err(err)?,
-            };
-            s.store.machine(mid).map_err(err)?.ok_or_else(|| "This machine no longer exists.".to_string())?
-        };
+        let machine = self.resolve_machine(machine_id)?;
         let resolved = if machine.is_local {
             machines::resolve_local_folder(folder)?
         } else {
@@ -1205,17 +1192,13 @@ impl Manager {
     }
 
     pub async fn complete_folder_on(&self, machine_id: Option<i64>, prefix: &str) -> Vec<String> {
-        let machine = {
-            let s = self.lock();
-            let mid = machine_id.or_else(|| s.store.local_machine_id().ok());
-            mid.and_then(|id| s.store.machine(id).ok().flatten())
-        };
-        match machine {
-            Some(m) if !m.is_local => {
+        match self.resolve_machine(machine_id) {
+            Ok(m) if !m.is_local => {
                 let path = self.path().await;
                 machines::complete_remote_folder(&m, path, prefix).await
             }
-            _ => {
+            Err(_) => vec![],
+            Ok(_) => {
                 let p = prefix.to_string();
                 tokio::task::spawn_blocking(move || complete_folder(&p)).await.unwrap_or_default()
             }
@@ -1224,11 +1207,7 @@ impl Manager {
 
     /// The full path of a folder, if there is one at `folder`.
     pub async fn find_folder(&self, machine_id: Option<i64>, folder: &str) -> Res<String> {
-        let machine = {
-            let s = self.lock();
-            let id = machine_id.map_or_else(|| s.store.local_machine_id(), Ok).map_err(err)?;
-            s.store.machine(id).map_err(err)?.ok_or("This machine no longer exists.")?
-        };
+        let machine = self.resolve_machine(machine_id)?;
         if machine.is_local {
             return machines::resolve_local_folder(folder);
         }

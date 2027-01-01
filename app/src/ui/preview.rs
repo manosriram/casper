@@ -34,20 +34,26 @@ pub struct Preview {
     scanning: Option<Task<()>>,
 }
 
+const LOCAL_HOSTS: [&str; 5] = ["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "[::]"];
+
 /// The first dev server's address in `text`.
 fn dev_url(text: &str) -> Option<Address> {
-    let hosts = ["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "[::]"];
     text.match_indices("://").find_map(|(at, _)| {
-        let scheme = text[..at].to_ascii_lowercase();
+        let prefix = &text.as_bytes()[..at];
+        if !prefix.last_chunk::<4>().is_some_and(|s| s.eq_ignore_ascii_case(b"http"))
+            && !prefix.last_chunk::<5>().is_some_and(|s| s.eq_ignore_ascii_case(b"https"))
+        {
+            return None;
+        }
         let rest = &text[at + 3..];
-        let host = hosts.iter().find(|h| rest.get(..h.len()).is_some_and(|r| r.eq_ignore_ascii_case(h)))?;
+        let host = LOCAL_HOSTS.iter().find(|h| rest.get(..h.len()).is_some_and(|r| r.eq_ignore_ascii_case(h)))?;
         let rest = rest[host.len()..].strip_prefix(':')?;
         let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
         let port = rest[..digits].parse().ok().filter(|p| *p >= 1000)?;
         let path = Some(&rest[digits..]).filter(|p| p.starts_with('/')).unwrap_or_default();
         let ends = |c: char| c.is_whitespace() || c.is_control() || "\"'`)]<>*".contains(c);
         let path = path[..path.find(ends).unwrap_or(path.len())].trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        (scheme.ends_with("http") || scheme.ends_with("https")).then(|| (port, path.into()))
+        Some((port, path.into()))
     })
 }
 
@@ -76,8 +82,7 @@ fn address(typed: &str, names: &[&str]) -> Result<Address, String> {
     };
     let port = port.parse().ok().filter(|p| *p > 0).ok_or_else(bad)?;
     let host = host.trim_start_matches('@');
-    let local = ["", "localhost", "127.0.0.1", "0.0.0.0", "[::1]", "[::]"];
-    if local.iter().chain(names).any(|n| n.eq_ignore_ascii_case(host)) {
+    if host.is_empty() || LOCAL_HOSTS.iter().chain(names).any(|n| n.eq_ignore_ascii_case(host)) {
         return Ok((port, path));
     }
     Err(format!("The preview only shows servers on this thread's machine, not on {host}."))
@@ -192,9 +197,11 @@ impl Preview {
             return;
         }
         let machine = self.machine.and_then(|id| self.state.read(cx).machine(id)).map(|m| &m.machine);
-        match address(&typed, &machine.map_or(vec![], |m| vec![m.name.as_str(), m.host.as_str()])) {
+        let names = machine.map(|m| [m.name.as_str(), m.host.as_str()]);
+        match address(&typed, names.as_ref().map_or(&[][..], |n| n.as_slice())) {
             Ok(address) => self.connect(address, window, cx),
             Err(e) => {
+                self.connecting = None;
                 self.error = Some(e.into());
                 cx.notify();
             }
@@ -206,6 +213,7 @@ impl Preview {
         // It stays there if this fails, so Reload can try it again.
         let shown = format!("{}:{}{}", self.name(cx), address.0, address.1);
         self.address.update(cx, |a, cx| a.set_value(shown, window, cx));
+        self.scanning = None;
         let opened = self.state.read(cx).preview(machine, address);
         self.error = None;
         self.connecting = Some(cx.spawn_in(window, async move |this, cx| {
@@ -214,7 +222,9 @@ impl Preview {
                 this.connecting = None;
                 if let Err(e) = opened.and_then(|t| this.load(t, window, cx)) {
                     this.error = Some(e.into());
-                    this.scan(window, cx);
+                    if this.page.is_none() {
+                        this.scan(window, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -236,6 +246,9 @@ impl Preview {
 
     fn scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(machine) = self.machine else { return };
+        if self.scanning.is_some() || self.connecting.is_some() {
+            return;
+        }
         let ports = self.state.read(cx).ports(machine);
         self.scanning = Some(cx.spawn_in(window, async move |this, cx| {
             let ports = ports.await.unwrap_or_default();
@@ -270,10 +283,11 @@ impl Preview {
                 .on_click(cx.listener(move |this, _, window, cx| this.connect((port, String::new()), window, cx)))
         });
         let again = button("scan").ghost().small().label("Look for dev servers");
-        let again = off(again, self.scanning.is_some());
+        let again = off(again, self.scanning.is_some() || self.connecting.is_some());
         let status = div().id("preview-status").test_support().role(Role::Status).aria_label(about);
-        v_flex()
-            .size_full()
+        let content = v_flex()
+            .min_h_full()
+            .w_full()
             .items_center()
             .justify_center()
             .gap_3()
@@ -283,7 +297,8 @@ impl Preview {
             .child(div().text_size(px(14.)).child("No preview open"))
             .child(status.text_size(px(12.)).text_color(muted).child(about))
             .child(h_flex().flex_wrap().justify_center().gap_1p5().children(ports))
-            .child(again.on_click(cx.listener(|this, _, window, cx| this.scan(window, cx))))
+            .child(again.on_click(cx.listener(|this, _, window, cx| this.scan(window, cx))));
+        div().id("preview-scroll").size_full().overflow_y_scroll().child(content)
     }
 }
 
@@ -293,7 +308,7 @@ impl Render for Preview {
         let dot = div().id("connected").test_support().role(Role::Image);
         let dot = dot.aria_label(if on { "Connected" } else { "Not connected" });
         let url = self.target.as_ref().map(|t| t.url.clone());
-        let busy = self.connecting.is_some();
+        let busy = self.connecting.is_some() || (self.scanning.is_some() && self.address.read(cx).value().trim().is_empty());
         // Below these, a tooltip would be behind the page.
         let tool = |id, icon, label| icon_button(id, icon, label, cx).tooltip(label).tooltip_placement(Placement::Left);
         let reload = tool("reload", IconName::RefreshCw, "Reload").loading(busy);
@@ -417,6 +432,7 @@ mod tests {
     #[test]
     fn dev_servers_are_found() {
         let is = |text: &str, port, path: &str| assert_eq!(dev_url(text), Some((port, path.into())), "{text}");
+        is(&format!("{}éHtTp://localhost:5000", "abc://".repeat(10000)), 5000, "");
         is("  ➜  Local:   http://localhost:5173/", 5173, "/");
         is("See **HTTP://127.0.0.1:3000**.", 3000, "");
         is("(http://0.0.0.0:8000/a?b=1#c)", 8000, "/a?b=1#c");

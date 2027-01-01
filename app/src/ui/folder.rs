@@ -44,7 +44,8 @@ fn plain(path: &str) -> &str {
 /// What's typed, then folders used before, then the ones it could go on to.
 fn rows(typed: &str, used: &[&String], inside: &[String]) -> Vec<Folder> {
     let own = plain(typed);
-    let (q, same) = (own.to_lowercase(), |f: &str| short(f) == short(own));
+    let q = own.to_lowercase();
+    let same = |f: &str| f == own || (own.starts_with('~') && short(f) == own);
     let fits = |f: &&&String| f.to_lowercase().contains(&q) || short(f).to_lowercase().contains(&q);
     let used: Vec<_> = used.iter().filter(fits).take(6).collect();
     let whole = own.starts_with(['/', '~']) && !used.iter().any(|f| same(f));
@@ -82,6 +83,8 @@ impl FolderPicker {
 
     fn look(&mut self, cx: &mut Context<Self>) {
         (self.active, self.problem, self.checking, self.send) = (0, None, None, false);
+        self.inside.clear();
+        self.scroll.scroll_to_item(0);
         let path = self.input.read(cx).value().to_string();
         self.asked = Some(cx.spawn(async move |this, cx| {
             // Each question can be an SSH command, so one for every key would be too many.
@@ -102,6 +105,7 @@ impl FolderPicker {
 
     /// Takes a folder, unless it isn't there.
     fn pick(&mut self, path: String, cx: &mut Context<Self>) {
+        self.asked = None;
         self.problem = None;
         let found = self.state.read(cx).find_folder(path);
         self.checking = Some(cx.spawn(async move |this, cx| {
@@ -230,7 +234,7 @@ impl FolderPicker {
 }
 
 impl Render for FolderPicker {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.state.read(cx);
         let local = s.here().and_then(|id| s.machine(id)).is_none_or(|m| m.machine.is_local);
         let rows = self.rows(cx);
@@ -251,7 +255,9 @@ impl Render for FolderPicker {
         let loading = loading.map(|text| {
             div().px_3().text_size(px(12.)).text_color(cx.theme().muted_foreground).child(text)
         });
-        let list = v_flex().id("folders").role(Role::ListBox).aria_label("Folders").max_h(px(224.));
+        // Leave room for the logo, composer and path field on short windows.
+        let visible = ((window.viewport_size().height.as_f32() - 340.) / 28.).floor().clamp(3., 8.);
+        let list = v_flex().id("folders").role(Role::ListBox).aria_label("Folders").max_h(px(visible * 28.));
         let list = list.overflow_y_scroll().track_scroll(&self.scroll);
         v_flex()
             .id("folder-picker")
@@ -293,6 +299,7 @@ mod tests {
         assert_eq!(list("/")[0], row("/", OWN));
         // Another user's home isn't `~`.
         assert_eq!(rows("/Users/other/x/", &[], &[]), [row("/Users/other/x", OWN)]);
+        assert_eq!(list("/Users/other/code/site")[0], row("/Users/other/code/site", OWN));
         assert_eq!(rows("nowhere", &used, &[]), []);
     }
 }
