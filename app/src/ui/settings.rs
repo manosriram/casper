@@ -99,12 +99,26 @@ impl Settings {
         .detach();
         let integrations = vec![];
         let (page, problem, confirming, program, signing_in) = (None, None, None, None, None);
-        Self { state, page, problem, confirming, start, program, integrations, signing_in }
+        let mut this = Self {
+            state,
+            page,
+            problem,
+            confirming,
+            start,
+            program,
+            integrations,
+            signing_in,
+        };
+        this.update(window, cx);
+        this
     }
 
     fn update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.state.read(cx);
         let page = s.settings;
+        if page.is_none() && self.page.is_none() {
+            return;
+        }
         if page == Some(Page::General) {
             let all = choices(&s.prefs, s.default_machine());
             let groups = ModelPicker::groups(s, &all);

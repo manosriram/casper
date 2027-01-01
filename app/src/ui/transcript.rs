@@ -42,6 +42,9 @@ pub struct Transcript {
     size: u8,
 }
 
+pub(super) struct ActionFailed;
+impl EventEmitter<ActionFailed> for Transcript {}
+
 /// Text from an agent. It can't load anything, as that would tell whoever runs the server, and only opens web pages and
 /// mail.
 pub fn markdown(text: &Entity<TextViewState>) -> TextView {
@@ -93,20 +96,20 @@ impl Transcript {
             Change::All => {
                 self.problem = None;
                 self.rows = (0..items).map(|_| Row::default()).collect();
-                (0..items).for_each(|i| self.fill(i, cx));
                 self.scroller.update(cx, |s, cx| s.reset(items + 2, cx));
             }
             Change::New => {
                 for i in self.rows.len()..items {
                     self.rows.push(Row::default());
-                    self.fill(i, cx);
                     self.scroller.update(cx, |s, cx| s.splice(i + 1..i + 1, 1, cx));
                     self.measure_tool_of(i, cx);
                 }
             }
             Change::Item(i) if *i < items => {
                 self.rows[*i].diff = None;
-                self.fill(*i, cx);
+                if self.rows[*i].text.is_some() {
+                    self.fill(*i, cx);
+                }
                 self.measure(*i, cx);
                 self.measure_tool_of(*i, cx);
             }
@@ -115,7 +118,8 @@ impl Transcript {
         cx.notify();
     }
 
-    /// Gives an item's Markdown to its view.
+    /// Only the scroller knows which rows need a view. Once drawn, update the same
+    /// entity so that streamed text keeps its selection and incremental parser.
     fn fill(&mut self, i: usize, cx: &mut Context<Self>) {
         let item = &self.state.read(cx).items[i];
         let text = match item.kind.as_str() {
@@ -123,7 +127,11 @@ impl Transcript {
             "permission" if item.body["name"] == "ExitPlanMode" => &item.body["input"]["plan"],
             _ => return,
         };
-        let Some(text) = text.as_str().map(String::from).filter(|t| !t.is_empty()) else { return };
+        let Some(text) = text.as_str().filter(|t| !t.is_empty()) else {
+            self.rows[i].text = None;
+            return;
+        };
+        let text = text.to_owned();
         match &self.rows[i].text {
             Some(view) => view.update(cx, |v, cx| v.set_text(&text, cx)),
             None => self.rows[i].text = Some(cx.new(|cx| TextViewState::markdown(&text, cx))),
@@ -160,6 +168,9 @@ impl Transcript {
             let problem = done.await.err().map(SharedString::from);
             this.update(cx, |this, cx| {
                 if this.state.read(cx).current == thread {
+                    if problem.is_some() {
+                        cx.emit(ActionFailed);
+                    }
                     this.problem = problem;
                     this.measure(this.rows.len(), cx);
                     cx.notify();
@@ -196,6 +207,11 @@ impl Transcript {
     }
 
     fn draw(&mut self, n: usize, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(i) = n.checked_sub(1)
+            && self.rows.get(i).is_some_and(|row| row.text.is_none())
+        {
+            self.fill(i, cx);
+        }
         let state = self.state.clone();
         let s = state.read(cx);
         let column = |content: AnyElement| {
@@ -373,6 +389,53 @@ impl Render for Transcript {
 
 #[cfg(test)]
 mod tests {
+    use super::{Change, Item, State, Transcript};
+    use gpui_kit::{AppContext, TestAppContext};
+
+    #[gpui_kit::test]
+    fn history_only_parses_markdown_when_drawn(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = std::env::temp_dir().join(format!("casper-history-{}", std::process::id()));
+        let state = cx.update(|cx| State::open(&dir, Some(String::new()), cx).unwrap());
+        let transcript = cx.new(|cx| Transcript::new(state.clone(), cx));
+        state.update(cx, |s, cx| {
+            s.items = (0..2000)
+                .map(|id| Item {
+                    id,
+                    kind: "text".into(),
+                    open: true,
+                    body: serde_json::json!({"text": "a **reply**"}),
+                })
+                .collect();
+            cx.emit(Change::All);
+        });
+        transcript.update(cx, |t, cx| {
+            assert_eq!(t.rows.len(), 2000);
+            assert!(t.rows.iter().all(|r| r.text.is_none()));
+            drop(t.draw(2000, cx)); // The thread origin occupies slot zero.
+            assert_eq!(t.rows.iter().filter(|r| r.text.is_some()).count(), 1);
+        });
+        let last = transcript.read_with(cx, |t, _| t.rows[1999].text.clone().unwrap());
+        state.update(cx, |s, cx| {
+            for i in [0, 1999] {
+                s.items[i].body["text"] = "a **reply** continues".into();
+                cx.emit(Change::Item(i));
+            }
+        });
+        transcript.update(cx, |t, cx| {
+            assert_eq!(t.rows[1999].text.as_ref(), Some(&last));
+            assert!(t.rows[0].text.is_none());
+            drop(t.draw(1, cx));
+            assert!(t.rows[0].text.is_some());
+        });
+        state.update(cx, |s, cx| {
+            s.items.clear();
+            cx.emit(Change::All);
+        });
+        assert!(transcript.read_with(cx, |t, _| t.rows.is_empty()));
+    }
+
     #[test]
     fn only_web_pages_and_mail_open() {
         for url in ["https://a.b", "HTTP://a.b", "mailto:me@a.b"] {

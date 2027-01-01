@@ -1,7 +1,7 @@
 //! Where the user writes: mention pills, the list that suggests them, who gets the message, and the model.
 use super::folder::FolderPicker;
 use super::picker::{ModelPicker, Models, machine_picker};
-use super::transcript::Transcript;
+use super::transcript::{ActionFailed, Transcript};
 use super::{button, machine_icon, off, provider_icon};
 use crate::mentions::{Choice, Piece, choices, find, mentions, name_of, pieces, providers, tidy, typing};
 use crate::state::{Change, State, short};
@@ -216,7 +216,12 @@ impl Composer {
         })
         .detach();
         // It says when a model couldn't be set, and then the old one is right again.
-        cx.observe_in(&transcript, window, |this, _, window, cx| this.offer(window, cx)).detach();
+        cx.subscribe_in(
+            &transcript,
+            window,
+            |this, _, _: &ActionFailed, window, cx| this.offer(window, cx),
+        )
+        .detach();
         cx.subscribe(&picker.list, |this, _, e: &SelectEvent<Models>, cx| {
             let SelectEvent::Confirm(Some(model)) = e else { return };
             let s = this.state.read(cx);

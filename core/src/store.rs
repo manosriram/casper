@@ -316,13 +316,13 @@ impl Store {
 
     pub fn items(&self, thread: i64) -> Result<Vec<Item>> {
         self.0
-            .prepare("SELECT id, kind, open, body FROM items WHERE thread = ?1 ORDER BY id")?
+            .prepare_cached("SELECT id, kind, open, body FROM items WHERE thread = ?1 ORDER BY id")?
             .query_map([thread], |r| {
                 Ok(Item {
                     id: r.get(0)?,
                     kind: r.get(1)?,
                     open: r.get(2)?,
-                    body: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+                    body: serde_json::from_str(r.get_ref(3)?.as_str()?).unwrap_or_default(),
                 })
             })?
             .collect()

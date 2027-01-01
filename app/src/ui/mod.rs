@@ -31,6 +31,7 @@ use composer::Composer;
 use preview::Preview;
 use settings::Settings;
 use sidebar::Sidebar;
+use std::cell::OnceCell;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use transcript::Transcript;
@@ -94,7 +95,7 @@ struct Parts {
     sidebar: Entity<Sidebar>,
     transcript: Entity<Transcript>,
     composer: Entity<Composer>,
-    settings: Entity<Settings>,
+    settings: OnceCell<Entity<Settings>>,
     preview: Entity<Preview>,
 }
 
@@ -120,7 +121,7 @@ impl Shell {
             let sidebar = cx.new(|cx| Sidebar::new(state.clone(), cx));
             let transcript = cx.new(|cx| Transcript::new(state.clone(), cx));
             let composer = cx.new(|cx| Composer::new(state.clone(), transcript.clone(), window, cx));
-            let settings = cx.new(|cx| Settings::new(state.clone(), window, cx));
+            let settings = OnceCell::new();
             let preview = cx.new(|cx| Preview::new(state.clone(), window, cx));
             cx.observe(&preview, |_, _, cx| cx.notify()).detach();
             Parts { state, sidebar, transcript, composer, settings, preview }
@@ -211,6 +212,11 @@ impl Render for Shell {
                 return page.child(alert.p(px(64.)).text_color(cx.theme().danger));
             }
         };
+        let panel = state.read(cx).settings.map(|_| {
+            let view =
+                settings.get_or_init(|| cx.new(|cx| Settings::new(state.clone(), window, cx)));
+            div().flex_1().min_h_0().child(view.clone())
+        });
         let s = state.read(cx);
         let beside = s.thread().is_some() && s.settings.is_none() && preview.read(cx).open;
         let covered = window.has_active_dialog(cx);
@@ -268,7 +274,7 @@ impl Render for Shell {
             v_flex().id("new").flex_1().min_h_0().items_center().p_6().child(above).child(composer.clone())
         });
         let main = v_flex().id("main").flex_1().min_w_0().h_full().child(bar).children(chat).children(new);
-        let main = main.children(s.settings.map(|_| div().flex_1().min_h_0().child(settings.clone())));
+        let main = main.children(panel);
         // The chat keeps 320, or 480 without a preview, as the controls of a new thread need that.
         let space = window.viewport_size().width.as_f32() - 320.;
         let sides = (180., (space - 160.).clamp(180., 420.));
