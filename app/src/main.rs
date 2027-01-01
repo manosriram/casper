@@ -56,7 +56,7 @@ fn shortcuts(state: &Entity<State>, cx: &mut App) {
     let s = state.clone();
     cx.on_action(move |_: &ToggleSettings, cx| {
         s.update(cx, |s, cx| {
-            let page = if s.settings.is_some() { None } else { Some(Page::Appearance) };
+            let page = if s.settings.is_some() { None } else { Some(Page::General) };
             s.show_settings(page, cx);
         })
     });

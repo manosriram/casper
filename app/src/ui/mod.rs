@@ -34,6 +34,13 @@ fn set_up(state: &Entity<State>, id: i64, cli: Provider, label: &'static str, th
     let s = state.read(cx);
     let on = s.machine(id).map_or("", |m| &m.machine.name);
     let (state, name) = (state.clone(), SharedString::from(format!("set-up-{}", cli.id())));
+    if label == "Sign in" && !cli.signs_in_here() {
+        let command = cli.login();
+        let copy = button(name).outline().xsmall().label("Copy command");
+        let copy = copy.tooltip(format!("Run {command} on {on}, then refresh"));
+        let copy = copy.accessibility_label(format!("Copy {command}, to sign in to {} on {on}", cli.name()));
+        return copy.on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(command.into()))).into_any_element();
+    }
     match s.setups.get(&(id, cli)) {
         Some(Setup::Working) => {
             let working = div().id(name).role(Role::Image).aria_label("Setting up");

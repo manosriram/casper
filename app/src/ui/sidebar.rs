@@ -1,6 +1,6 @@
 //! The thread list, grouped by status with linked threads under the one they came from, or the pages of Settings.
 use super::{dot, icon_button, item, machine_card, provider_icon, title_bar};
-use crate::prefs::Density;
+use crate::prefs::{Density, Theme};
 use crate::state::{Page, State, base, short};
 use crate::theme::Palette;
 use casper_core::threads::{Status, Summary};
@@ -271,10 +271,22 @@ impl Render for Sidebar {
         let side = v_flex().id("sidebar").size_full().bg(cx.theme().sidebar).child(top);
         if let Some(open) = s.settings {
             let back = item("back", "Threads", false, cx).on_click(settings(None));
-            let pages = v_flex().id("pages").role(Role::Navigation).aria_label("Settings").mt_2();
+            let pages = v_flex().id("pages").role(Role::Navigation).aria_label("Settings").mt_2().gap_px();
             let pages = pages.children(Page::ALL.map(|page| {
                 let name = SharedString::from(format!("{page:?}"));
-                item(name.clone(), name.clone(), page == open, cx).on_click(settings(Some(page))).child(name)
+                let icon = match page {
+                    Page::General => IconName::Settings2,
+                    Page::Appearance => IconName::Palette,
+                    Page::Machines => IconName::HardDrive,
+                    Page::Providers => IconName::SquareTerminal,
+                    Page::Integrations => IconName::Network,
+                    Page::About => IconName::Info,
+                };
+                item(name.clone(), name.clone(), page == open, cx)
+                    .h(px(28.))
+                    .on_click(settings(Some(page)))
+                    .child(Icon::new(icon).size(px(14.)))
+                    .child(name)
             }));
             let back = back.child(Icon::new(IconName::ArrowLeft).size_4()).child("Threads");
             return side.child(v_flex().px_2().child(back).child(pages));
@@ -286,10 +298,16 @@ impl Render for Sidebar {
             .child(div().text_size(px(11.)).text_color(Palette::of(cx).faint).child("⌘N"));
         let gear = icon_button("settings", IconName::Settings, "Settings", cx)
             .tooltip("Settings (⌘,)")
-            .on_click(settings(Some(Page::Appearance)));
+            .on_click(settings(Some(Page::General)));
+        let dark = cx.theme().is_dark();
+        let (icon, label) = if dark { (IconName::Sun, "Light theme") } else { (IconName::Moon, "Dark theme") };
+        let theme = icon_button("theme", icon, label, cx).tooltip(label).on_click(cx.listener(move |this, _, _, cx| {
+            let theme = if dark { Theme::Light } else { Theme::Dark };
+            this.state.update(cx, |s, cx| s.set(|p| p.theme = theme, cx));
+        }));
         side.child(div().px_2().child(new))
             .child(div().flex_1().min_h_0().mt_1().child(self.threads(cx).size_full().overflow_y_scrollbar()))
-            .child(h_flex().p_2().justify_end().child(gear))
+            .child(h_flex().p_2().gap_0p5().justify_end().child(theme).child(gear))
     }
 }
 

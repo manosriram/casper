@@ -30,11 +30,12 @@ kill $t; rm -rf "$d"
 printf '\n__DONE__%s\n' $s
 "#;
 
-fn args(cli: Provider) -> &'static [&'static str] {
+/// OpenCode has none: its device sign-in asks to compare a code with the terminal's, so the user runs it there.
+fn args(cli: Provider) -> Option<&'static [&'static str]> {
     match cli {
-        Provider::Claude => &["auth", "login", "--claudeai"],
-        Provider::OpenCode => &["auth", "login", "--standalone", "opencode", "--method", "device"],
-        Provider::Antigravity => &["login"],
+        Provider::Claude => Some(&["auth", "login", "--claudeai"]),
+        Provider::OpenCode => None,
+        Provider::Antigravity => Some(&["login"]),
     }
 }
 
@@ -43,7 +44,7 @@ fn page(cli: Provider, said: &str) -> Option<Url> {
     let url = Url::parse(said).ok().filter(|u| u.scheme() == "https")?;
     let homes: &[&str] = match cli {
         Provider::Claude => &["claude.ai", "claude.com"],
-        Provider::OpenCode => &["opencode.ai"],
+        Provider::OpenCode => &[],
         Provider::Antigravity => &["accounts.google.com"],
     };
     let host = url.host_str()?;
@@ -81,9 +82,10 @@ async fn forward(m: &Machine, path: &str, port: u16) -> Result<Child, String> {
 /// `open` gets the page to show. Returns once the CLI says it's done, which doesn't have to mean it's signed in.
 pub async fn sign_in(m: &Machine, path: &str, cli: Provider, open: oneshot::Sender<String>) -> Result<(), String> {
     let name = cli.name();
+    let args = args(cli).ok_or_else(|| format!("Run `{}` on {} to sign in to {name}.", cli.login(), m.name))?;
     let found = if m.is_local { cli.find(path) } else { Some(cli.bin().into()) };
     let bin = found.ok_or_else(|| format!("{name} isn't installed."))?.to_string_lossy().into_owned();
-    let words = ["-c", SCRIPT, "sh", &bin].into_iter().chain(args(cli).iter().copied()).map(String::from);
+    let words = ["-c", SCRIPT, "sh", &bin].into_iter().chain(args.iter().copied()).map(String::from);
     let words: Vec<String> = words.collect();
     let mut cmd = if m.is_local {
         let mut cmd = Command::new("/bin/sh");
@@ -114,12 +116,7 @@ pub async fn sign_in(m: &Machine, path: &str, cli: Provider, open: oneshot::Send
             });
             return if code == "0" { Ok(()) } else { Err(format!("{name} couldn't sign in. {last}").trim().into()) };
         }
-        let said = match cli {
-            // It only says the page, with the code already in it.
-            Provider::OpenCode => line.find("https://").and_then(|at| line[at..].split_whitespace().next()),
-            _ => line.strip_prefix("__PAGE__"),
-        };
-        if let Some(page) = said.and_then(|s| page(cli, s)) {
+        if let Some(page) = line.strip_prefix("__PAGE__").and_then(|s| page(cli, s)) {
             if let Some(open) = open.take() {
                 if let Some(port) = port(&page).filter(|_| !m.is_local) {
                     tunnel = Some(forward(m, path, port).await?);
@@ -140,9 +137,9 @@ mod tests {
     fn only_the_clis_own_pages_open() {
         let back = "https://claude.com/cai/oauth/authorize?code=true&redirect_uri=http%3A%2F%2Flocalhost%3A64810%2Fcallback";
         assert_eq!(page(Provider::Claude, back).as_ref().and_then(port), Some(64810));
-        let device = "https://opencode.ai/console/device?user_code=AB-CD";
-        assert_eq!(page(Provider::OpenCode, device).as_ref().map(port), Some(None));
-        for other in ["http://claude.ai/x", "https://claude.ai.evil.com/x", "https://evilclaude.ai/x", "file:///etc", device] {
+        let google = "https://accounts.google.com/o/oauth2/auth?redirect_uri=http%3A%2F%2Flocalhost%3A53611%2Fauth%2Fcallback";
+        assert_eq!(page(Provider::Antigravity, google).as_ref().and_then(port), Some(53611));
+        for other in ["http://claude.ai/x", "https://claude.ai.evil.com/x", "https://evilclaude.ai/x", "file:///etc", google] {
             assert!(page(Provider::Claude, other).is_none(), "{other}");
         }
     }

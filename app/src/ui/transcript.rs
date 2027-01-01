@@ -1,5 +1,5 @@
 //! The open thread's messages. Only the ones in sight are drawn.
-use super::{dot, set_up};
+use super::{dot, machine_icon, provider_icon, set_up};
 use crate::mentions::{Piece, pieces};
 use crate::state::{Change, Setup, State};
 use crate::theme::Palette;
@@ -7,6 +7,7 @@ use casper_core::store::Item;
 use casper_core::threads::Status;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
+use gpui_kit::component::input::InputToken;
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewState};
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
@@ -299,9 +300,8 @@ impl Transcript {
         let sign_in = sign_in.map(|t| {
             let (machine, cli) = (t.thread.machine_id, t.thread.provider);
             let about = match s.setups.get(&(machine, cli)) {
-                Some(Setup::Browser(_)) => Some("Waiting for you to sign in with your browser…".to_string()),
                 Some(Setup::Failed(e)) => Some(e.clone()),
-                _ => None,
+                setup => setup.and_then(|s| s.waiting(cli)),
             };
             let button = set_up(&self.state, machine, cli, "Sign in", Some(t.thread.id), cx);
             h_flex().gap_2().text_color(muted).child(button).children(about)
@@ -314,16 +314,44 @@ impl Transcript {
 /// What the user wrote. The models and machines it names stand out.
 fn message(text: String, s: &State, cx: &App) -> Div {
     let here = s.thread().map(|t| t.thread.machine_id);
-    let pill = HighlightStyle {
-        background_color: Some(cx.theme().popover),
-        font_weight: Some(FontWeight(550.)),
-        ..Default::default()
-    };
-    let named = pieces(&s.prefs, &text, here).into_iter().filter(|p| !matches!(p.1, Piece::Text(_)));
-    let named: Vec<_> = named.map(|(at, _)| (at, pill)).collect();
-    let text = SelectableText::new("message", text).in_paint_order().highlights(named);
     let bubble = div().max_w(relative(0.85)).px_3().py_2().rounded(cx.theme().radius_lg).bg(Palette::of(cx).active);
-    div().w_full().flex().justify_end().child(bubble.child(text))
+    let bubble = bubble.child(pilled(&text, pieces(&s.prefs, &text, here), cx));
+    div().w_full().flex().justify_end().child(bubble)
+}
+
+/// `text` with the same pills as the composer. Text can't hold them, so with any, its words flow around them.
+fn pilled(text: &str, pieces: Vec<(std::ops::Range<usize>, Piece)>, cx: &App) -> AnyElement {
+    if pieces.iter().all(|p| matches!(p.1, Piece::Text(_))) {
+        return SelectableText::new("message", text.to_string()).in_paint_order().into_any_element();
+    }
+    let mut flow = h_flex().flex_wrap();
+    let mut n = 0usize;
+    let mut next = || {
+        n += 1;
+        ("piece", n)
+    };
+    for (at, piece) in pieces {
+        let (name, icon) = match piece {
+            Piece::Text(t) => {
+                for (k, line) in t.split('\n').enumerate() {
+                    if k > 0 {
+                        flow = flow.child(div().w_full()); // a line break
+                    }
+                    if line.is_empty() && k > 0 {
+                        flow = flow.child(div().w_full().child(" ")); // an empty line
+                    }
+                    for word in line.split_inclusive(' ') {
+                        flow = flow.child(SelectableText::new(next(), word.to_string()).in_paint_order());
+                    }
+                }
+                continue;
+            }
+            Piece::Model(c) => (c.handle, provider_icon(c.provider, cx)),
+            Piece::Machine(m) => (text[at.start + 1..at.end].to_string(), machine_icon(&m.machine.icon)),
+        };
+        flow = flow.child(div().id(next()).child(InputToken::label(name).icon(icon)));
+    }
+    flow.into_any_element()
 }
 
 impl Render for Transcript {

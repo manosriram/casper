@@ -218,10 +218,19 @@ impl Settings {
             let on = *on;
             this.set(cx, |p| p.auto_preview = on);
         }));
+        let auto = Switch::new("auto-mode").cursor_pointer().color(cx.theme().success);
+        let auto = auto.checked(s.prefs.auto_mode).accessibility_label("Auto mode");
+        let auto = auto.on_change(cx.listener(|this, on: &bool, _, cx| {
+            let on = *on;
+            this.set(cx, |p| p.auto_mode = on);
+        }));
+        let about = "Claude and Antigravity run what's safe without asking, and ask before anything risky. OpenCode \
+            has no auto mode. For threads that start from now on.";
         let start = row("Default machine", Some("New threads start on this machine.".into()), cx);
         v_flex()
             .child(start.child(boxed(div()).child(machine)))
             .child(model.child(boxed(div()).child(self.start.draw(name, false))))
+            .child(row("Auto mode", Some(about.into()), cx).child(auto))
             .child(row("Open Live Preview when a dev server starts", None, cx).child(preview))
     }
 
@@ -274,8 +283,12 @@ impl Settings {
         });
         let failed = CLIS.into_iter().filter_map(|cli| match setups.get(&(id, cli)) {
             Some(Setup::Failed(e)) => Some(e.clone()),
-            Some(Setup::Browser(_)) => Some(format!("Sign in to {} with your browser.", cli.name())),
-            _ => None,
+            setup => setup.and_then(|s| s.waiting(cli)).or_else(|| {
+                let found = m.providers.iter().find(|p| p.id == cli && p.path.is_some());
+                let signed_out = found.and_then(|p| p.problem.as_ref()).is_some_and(|p| cli.signed_out(p));
+                (m.online && signed_out && !cli.signs_in_here())
+                    .then(|| format!("Run `{}` on {}, then refresh.", cli.login(), m.machine.name))
+            }),
         });
         let failed: Vec<_> = failed
             .map(|e| div().pl(px(15.)).text_size(px(12.)).text_color(muted).child(e))
@@ -400,7 +413,9 @@ impl Settings {
         }
         v_flex().children(all.iter().map(|p| {
             let (id, on) = (p.id, !s.prefs.off.contains(&p.id));
+            let waiting = s.local().and_then(|m| s.setups.get(&(m.machine.id, id))).and_then(|s| s.waiting(id));
             let (about, colour) = match &p.problem {
+                _ if let Some(waiting) = waiting => (waiting, muted),
                 Some(problem) => (problem.clone(), cx.theme().danger),
                 None if !on => ("Off".into(), muted),
                 None if p.models.len() == 1 => ("1 model".into(), muted),

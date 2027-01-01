@@ -13,6 +13,7 @@ enum Call {
     /// Like `Resume`, but the CLI replays the conversation first.
     Load,
     Model,
+    Mode,
     Prompt,
 }
 
@@ -36,6 +37,8 @@ pub struct Acp {
     folder: String,
     model: String,
     session: Option<String>,
+    /// Whether it decides itself which tools are safe to run, as Antigravity's `auto` mode does.
+    auto: bool,
     /// The MCP servers its sessions get.
     servers: Value,
     ready: bool,
@@ -59,6 +62,7 @@ impl Acp {
         model: &str,
         session: Option<&str>,
         mcp: Option<(&str, &str)>,
+        auto: bool,
     ) -> Self {
         let server = |(url, token): (&str, &str)| {
             let auth = json!({ "name": "Authorization", "value": format!("Bearer {token}") });
@@ -69,6 +73,8 @@ impl Acp {
             folder: folder.into(),
             model: model.into(),
             session: session.map(String::from),
+            // OpenCode's modes are only build and plan.
+            auto: auto && provider == Provider::Antigravity,
             servers: mcp.into_iter().map(server).collect(),
             ready: false,
             calls: HashMap::new(),
@@ -130,7 +136,12 @@ impl Acp {
                 };
                 (self.session.clone().map(Event::Session).into_iter().collect(), out)
             }
-            (Call::Model, None) => {
+            (Call::Model, None) if self.auto => {
+                let p = json!({ "sessionId": self.session, "modeId": "auto" });
+                (vec![], self.call(Call::Mode, "session/set_mode", p))
+            }
+            // Without its auto mode, it asks for every tool, which is how it would be anyway.
+            (Call::Model | Call::Mode, None) | (Call::Mode, Some(_)) => {
                 self.ready = true;
                 let ended = std::mem::take(&mut self.dropped).then_some(Event::TurnEnded { error: None });
                 (ended.into_iter().collect(), self.send_queued())
