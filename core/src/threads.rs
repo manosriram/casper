@@ -1,11 +1,11 @@
-//! Threads and the CLI processes behind them. Knows nothing about Tauri, so tests can run it against a fake CLI.
+//! Threads and the CLI processes behind them. Knows nothing about the UI, so tests can run it against a fake CLI.
 
 use crate::agent::{Agent, Event, Info, Provider, SESSION_LOST, own_session};
 use crate::machines::{self, MachineStatus};
 use crate::mcp::{self, IntegrationConfig, IntegrationInfo, McpServer};
-use crate::preview::{self, PreviewCapabilities, PreviewTarget, Previews};
+use crate::preview::{self, PreviewTarget, Previews};
 use crate::store::{Item, Machine, Store, Thread};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,17 +19,15 @@ use tokio::time::{sleep, timeout};
 
 const STOP_GRACE: Duration = Duration::from_secs(8);
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Status {
     Permission,
     Working,
     Idle,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 pub struct Summary {
-    #[serde(flatten)]
     pub thread: Thread,
     pub status: Status,
     /// What a linked thread said last, for the card in the thread it came from.
@@ -39,12 +37,11 @@ pub struct Summary {
 }
 
 /// A model a message is addressed to with `@handle`, optionally targeting another machine.
-#[derive(Clone, Deserialize)]
+#[derive(Clone)]
 pub struct Target {
     pub provider: Provider,
     pub model: String,
     pub handle: String,
-    #[serde(default)]
     pub machine_id: Option<i64>,
 }
 
@@ -486,10 +483,6 @@ impl Manager {
             Some(m) => preview::detect_ports(&m, path).await,
             None => vec![],
         }
-    }
-
-    pub async fn preview_capabilities(&self) -> PreviewCapabilities {
-        preview::capabilities(self.path().await)
     }
 
     pub async fn start_mcp(&self) -> Res<McpServer> {

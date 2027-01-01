@@ -1,7 +1,6 @@
 node_modules/
 dist/
 target/
-src-tauri/gen/
 .DS_Store
 
 # Planning docs and mockups stay local

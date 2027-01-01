@@ -1,9 +1,8 @@
-//! Live Preview backend: local/SSH port forwarding for web apps, dev-port discovery, and tool capability checks.
+//! Live Preview backend: local/SSH port forwarding for web apps and dev-port discovery.
 
 use crate::agent::own_session;
 use crate::machines;
 use crate::store::Machine;
-use serde::Serialize;
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::process::Stdio;
@@ -11,19 +10,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tokio::process::{Child, Command};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct PreviewTarget {
     pub url: String,
     pub display: String,
     pub port: u16,
     pub forwarded: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct PreviewCapabilities {
-    pub web: bool,
-    pub android: bool,
-    pub desktop: bool,
 }
 
 struct Forward {
@@ -179,18 +171,4 @@ pub async fn detect_ports(machine: &Machine, path: &str) -> Vec<u16> {
         .filter_map(|l| l.trim().parse::<u16>().ok())
         .filter(|&p| (3000..=9999).contains(&p))
         .collect()
-}
-
-/// Checks which Live Preview backends are ready on this Mac.
-pub fn capabilities(path: &str) -> PreviewCapabilities {
-    let has = |bin: &str| {
-        std::env::split_paths(path)
-            .chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into(), "/usr/bin".into()])
-            .any(|d| d.join(bin).is_file())
-    };
-    PreviewCapabilities {
-        web: true,
-        android: has("scrcpy") && has("adb"),
-        desktop: has("websockify") || has("novnc_proxy"),
-    }
 }

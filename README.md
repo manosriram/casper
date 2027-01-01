@@ -23,8 +23,8 @@ casper brings Claude Code, OpenCode and Antigravity into a single chat interface
 
 | Layer | Technology |
 | --- | --- |
-| Desktop shell | Tauri 2 |
-| Interface | Vue 3, TypeScript, Tailwind CSS, shadcn-vue |
+| Interface | Rust, GPUI, gpui-kit |
+| Live preview | The system web view, through wry |
 | Core | Rust, Tokio |
 | Storage | SQLite, system keychain |
 | Remote transport | SSH over Tailscale |
@@ -50,8 +50,9 @@ The Rust core starts each CLI, translates its native protocol into a common set 
 | --- | --- | --- |
 | 1 | Desktop application with local Claude Code threads | Done |
 | 2 | OpenCode, Antigravity and model handoff | Done |
-| 3 | Remote machines over SSH | Next |
-| 4 | Integrations, starting with Backrest and Immich | Planned |
-| 5 | Live preview for web, Android and desktop applications | Planned |
+| 3 | Remote machines over SSH | Done |
+| 4 | Integrations, starting with Backrest and Immich | Done |
+| 5 | Live preview for web applications | Done |
+| 6 | Live preview for Android and desktop applications | Planned |
 
 macOS is the first supported platform, followed by Linux.

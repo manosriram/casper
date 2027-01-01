@@ -1,6 +1,6 @@
 [package]
-# "casper" is the Tauri app's until src-tauri goes.
-name = "casper-app"
+name = "casper"
+description = "A desktop client for running AI coding agents across your own machines."
 version.workspace = true
 edition.workspace = true
 
@@ -19,6 +19,20 @@ wry = "0.57.3" # the one gpui-webview has
 block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+
+[package.metadata.packager]
+product-name = "casper"
+identifier = "com.manosriram.casper"
+category = "DeveloperTool"
+binaries = [{ path = "casper", main = true }]
+icons = ["assets/icon.icns", "assets/icon.png"]
+
+[package.metadata.packager.macos]
+info-plist-path = "Info.plist"
+signing-identity = "-" # no certificate, so other Macs warn about it
+
+[package.metadata.packager.deb]
+depends = ["libgtk-3-0", "libwebkit2gtk-4.1-0", "libxkbcommon0", "libxkbcommon-x11-0", "libfontconfig1", "libvulkan1"]
 
 [dev-dependencies]
 gpui-kit = { version = "=1.2.0", features = ["test-support"] }

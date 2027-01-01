@@ -24,7 +24,6 @@ actions!(
         ShowAll, Quit]
 );
 
-/// The folder the Tauri app uses, so its threads are here too.
 fn data_dir() -> PathBuf {
     let home = std::env::home_dir().unwrap_or_default();
     let data = if cfg!(target_os = "macos") {

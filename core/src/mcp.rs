@@ -2,7 +2,6 @@
 //! Keys stay on this Mac (macOS Keychain); CLIs only see tool results, locally or over an SSH `-R` tunnel.
 
 use base64::Engine as _;
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -10,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct IntegrationInfo {
     pub id: String,
     pub name: String,

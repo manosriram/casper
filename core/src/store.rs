@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct IntegrationRow {
     pub id: String,
     pub enabled: bool,
@@ -26,7 +26,7 @@ pub struct Machine {
     pub last_seen: Option<i64>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 pub struct Thread {
     pub id: i64,
     pub title: String,
@@ -36,7 +36,6 @@ pub struct Thread {
     pub machine_id: i64,
     /// The thread this one was handed over from.
     pub parent: Option<i64>,
-    #[serde(skip)]
     pub session: Option<String>,
 }
 
