@@ -1,0 +1,39 @@
+[package]
+name = "casper"
+description = "A desktop client for running AI coding agents across your own machines."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+casper-core = { path = "../core" }
+gpui-kit = "=1.2.0"
+gpui-webview = "=1.2.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.158"
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "sync", "time"] }
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
+wry = "0.57.3" # the one gpui-webview has
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSApplication", "NSEvent", "NSImage", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSData", "NSString"] }
+
+[package.metadata.packager]
+product-name = "casper"
+identifier = "com.manosriram.casper"
+category = "DeveloperTool"
+binaries = [{ path = "casper", main = true }]
+icons = ["assets/icon.icns", "assets/icon.png"]
+
+[package.metadata.packager.macos]
+info-plist-path = "Info.plist"
+signing-identity = "-" # no certificate, so other Macs warn about it
+
+[package.metadata.packager.deb]
+depends = ["libgtk-3-0", "libwebkit2gtk-4.1-0", "libxkbcommon0", "libxkbcommon-x11-0", "libfontconfig1", "libvulkan1"]
+
+[dev-dependencies]
+gpui-kit = { version = "=1.2.0", features = ["test-support"] }

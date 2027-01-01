@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "$0")" && pwd)"
+TARGET=""
+CMD=""
+FORWARD=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -L)
+      FORWARD="$2"
+      shift 2
+      ;;
+    -o|-p|-O)
+      shift 2
+      ;;
+    -*)
+      shift
+      ;;
+    *)
+      if [ -z "$TARGET" ]; then
+        TARGET="$1"
+        shift
+      else
+        CMD="$*"
+        break
+      fi
+      ;;
+  esac
+done
+
+# `-N -L 127.0.0.1:from:localhost:to` passes connections on until it's killed.
+if [ -n "$FORWARD" ] && [[ "$TARGET" != *offline* ]]; then
+  exec node -e '
+    const net = require("net"), [on, from, host, to] = process.argv[1].split(":");
+    net.createServer((a) => {
+      const b = net.connect(+to, host);
+      for (const [x, y] of [[a, b], [b, a]]) x.on("error", () => y.destroy()).pipe(y);
+    }).listen(+from, on);
+  ' "$FORWARD"
+fi
+
+# ControlMaster exit command has no remote command
+if [ -z "$CMD" ]; then
+  exit 0
+fi
+
+case "$TARGET" in
+  *offline*)
+    echo "ssh: connect to host $TARGET port 22: Operation timed out" >&2
+    exit 255
+    ;;
+esac
+
+# Run the remote shell command locally with our fake CLIs first on PATH.
+# Strip the remote_exec_script's PATH prepend so fake CLIs stay ahead of system binaries.
+export PATH="$BIN_DIR:$PATH"
+# Its own home folder, so nothing runs in the real one.
+export HOME="${TMPDIR:-/tmp}/casper-remote-home"
+mkdir -p "$HOME"
+# Tests cut a machine off with this file, and find its connections by the name in their command.
+if [ -e "$HOME/down-${TARGET#*@}" ]; then
+  echo "ssh: connect to host $TARGET port 22: Operation timed out" >&2
+  exit 255
+fi
+export FAKE_HOST="${TARGET#*@}"
+exec /bin/sh -c ": ssh-to-${TARGET#*@}; PATH=\"$BIN_DIR:\$PATH\"; $CMD"
