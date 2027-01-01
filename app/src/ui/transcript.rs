@@ -266,11 +266,18 @@ impl Transcript {
             let line = h_flex().id("working").test_support().h(px(32.)).gap_2().px_2().text_color(muted);
             line.children(dot(Status::Working, cx)).child("Working")
         });
+        let away = s.thread().filter(|t| t.away && t.status != Status::Idle).map(|t| {
+            let name = s.machine(t.thread.machine_id).map_or("its machine", |m| &m.machine.name);
+            let text = format!("Can't reach {name} right now. The agent carries on there, and casper keeps trying.");
+            let line = div().id("away").test_support().role(Role::Status).aria_label(text.clone()).px_2();
+            line.text_color(muted).child(text)
+        });
         let problem = self.problem.clone().map(|p| {
             let alert = div().id("problem").test_support().role(Role::Alert).aria_label(p.clone());
             alert.text_color(cx.theme().danger).child(SelectableText::new("text", p).in_paint_order())
         });
-        v_flex().pt_3().pb_2().gap_3().text_size(px(13.)).children(working).children(problem).into_any_element()
+        let footer = v_flex().pt_3().pb_2().gap_3().text_size(px(13.));
+        footer.children(working).children(away).children(problem).into_any_element()
     }
 }
 

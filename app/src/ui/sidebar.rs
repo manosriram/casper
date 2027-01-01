@@ -1,4 +1,4 @@
-//! The thread list, grouped by status, or the pages of Settings.
+//! The thread list, grouped by status with linked threads under the one they came from, or the pages of Settings.
 use super::{dot, icon_button, item, provider_icon, title_bar};
 use crate::prefs::Density;
 use crate::state::{Page, State, base, short};
@@ -12,6 +12,48 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
+use std::collections::{HashMap, HashSet};
+
+/// A thread and the ones that came out of it, oldest first.
+struct Family<'a> {
+    top: &'a Summary,
+    linked: Vec<Family<'a>>,
+    /// The most urgent status among them, which decides the group they're in.
+    status: Status,
+    /// The place in the list of the one that's highest.
+    at: usize,
+}
+
+impl Family<'_> {
+    /// How many there are with one of these statuses.
+    fn count(&self, of: &[Status]) -> usize {
+        usize::from(of.contains(&self.top.status)) + self.linked.iter().map(|f| f.count(of)).sum::<usize>()
+    }
+}
+
+/// A thread whose parent was deleted stands on its own.
+fn families(threads: &[Summary]) -> Vec<Family<'_>> {
+    type Linked<'a> = HashMap<Option<i64>, Vec<(usize, &'a Summary)>>;
+    fn under<'a>(parent: Option<i64>, all: &mut Linked<'a>) -> Vec<Family<'a>> {
+        let own = all.remove(&parent).unwrap_or_default();
+        let family = |(at, top): (usize, &'a Summary)| {
+            let mut linked = under(Some(top.thread.id), all);
+            linked.sort_by_key(|f| f.top.thread.id);
+            let status = linked.iter().map(|f| f.status).chain([top.status]).min_by_key(|s| *s as u8);
+            let at = linked.iter().map(|f| f.at).fold(at, usize::min);
+            Family { top, linked, status: status.unwrap_or(top.status), at }
+        };
+        own.into_iter().map(family).collect()
+    }
+    let known: HashSet<_> = threads.iter().map(|t| t.thread.id).collect();
+    let mut all = Linked::new();
+    for (at, t) in threads.iter().enumerate() {
+        all.entry(t.thread.parent.filter(|p| known.contains(p))).or_default().push((at, t));
+    }
+    let mut families = under(None, &mut all);
+    families.sort_by_key(|f| f.at);
+    families
+}
 
 pub struct Sidebar {
     state: Entity<State>,
@@ -58,17 +100,39 @@ impl Sidebar {
         cx.notify();
     }
 
-    fn row(&self, t: &Summary, cx: &Context<Self>) -> impl IntoElement + use<> {
+    /// What the row says about where the thread runs.
+    fn place(&self, t: &Summary, cx: &App) -> String {
         let s = self.state.read(cx);
+        match s.machine(t.thread.machine_id) {
+            Some(m) if s.prefs.machines.len() > 1 => format!("@{}", m.machine.name),
+            _ => base(&t.thread.folder).to_string(),
+        }
+    }
+
+    /// The row of a thread and, unless they're hidden, those of its linked threads. `above` is its parent's place.
+    fn family(&self, f: &Family, above: Option<&str>, cx: &Context<Self>) -> Div {
+        let place = self.place(f.top, cx);
+        let open = !self.state.read(cx).prefs.collapsed.contains(&f.top.thread.id);
+        let shown = if above == Some(&place) { String::new() } else { place.clone() };
+        let rows = v_flex().flex_shrink_0().child(self.row(f, open, shown, cx));
+        if !open || f.linked.is_empty() {
+            return rows;
+        }
+        // The line starts under the middle of the parent's icon.
+        let linked = v_flex().ml(px(14.)).pl_1().border_l_1().border_color(cx.theme().input);
+        rows.child(linked.children(f.linked.iter().map(|l| self.family(l, Some(&place), cx))))
+    }
+
+    fn row(&self, f: &Family, open: bool, place: String, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let s = self.state.read(cx);
+        let t = f.top;
+        // What needs attention shows on the parent when the thread itself is hidden.
+        let status = if open { t.status } else { f.status };
         let (id, faint) = (t.thread.id, Palette::of(cx).faint);
         let compact = s.prefs.density == Density::Compact;
         let current = s.current == Some(id);
         let title = SharedString::from(&t.thread.title);
-        let place = match s.machine(t.thread.machine_id) {
-            Some(m) if s.prefs.machines.len() > 1 => format!("@{}", m.machine.name),
-            _ => base(&t.thread.folder).to_string(),
-        };
-        let label = match t.status {
+        let label = match status {
             Status::Permission => format!("{title}, needs permission"),
             Status::Working => format!("{title}, working"),
             Status::Idle => title.to_string(),
@@ -77,7 +141,7 @@ impl Sidebar {
         let renaming = self.renaming.as_ref().filter(|r| r.0 == id).map(|r| &r.1);
         let row = item(("thread", id as u64), label, current, cx)
             .h(px(if compact { 28. } else { 44. }))
-            .when(t.status != Status::Idle, |d| d.text_color(cx.theme().foreground))
+            .when(status != Status::Idle, |d| d.text_color(cx.theme().foreground))
             .on_hover(cx.listener(move |this, over, _, cx| {
                 if *over {
                     this.hovered = Some(id);
@@ -95,17 +159,32 @@ impl Sidebar {
             });
             return row.child(div().flex_1().min_w_0().on_action(cancel).child(input)).into_any_element();
         }
-        let linked = t.thread.parent.map(|_| {
-            let icon = Icon::default().data(include_bytes!("../../assets/corner-down-right.svg"));
-            icon.size(px(12.)).flex_shrink_0().text_color(faint)
-        });
-        let name = h_flex().min_w_0().gap_1().children(linked).child(div().min_w_0().truncate().child(title.clone()));
-        let place = div().text_size(px(11.)).truncate().text_color(faint).child(place);
+        let name = div().min_w_0().truncate().child(title.clone());
+        // Beside the toggle, the buttons that come with the pointer leave no room for it.
+        let crowded = compact && !f.linked.is_empty() && self.hovered == Some(id);
+        let place = (!place.is_empty() && !crowded).then_some(place);
+        let place = place.map(|place| div().text_size(px(11.)).truncate().text_color(faint).child(place));
         let text = if compact {
-            h_flex().gap_1p5().child(name.flex_1()).child(place.flex_shrink_0().max_w(px(80.)))
+            h_flex().gap_1p5().child(name.flex_1()).children(place.map(|p| p.flex_shrink_0().max_w(px(80.))))
         } else {
-            v_flex().line_height(relative(1.35)).child(name).child(place)
+            v_flex().line_height(relative(1.35)).child(name).children(place)
         };
+        let fold = (!f.linked.is_empty()).then(|| {
+            let count = f.count(&[Status::Permission, Status::Working, Status::Idle]) - 1;
+            let threads = if count == 1 { "linked thread" } else { "linked threads" };
+            let (icon, verb) = if open { (IconName::ChevronDown, "Hide") } else { (IconName::ChevronRight, "Show") };
+            let says = SharedString::from(format!("{verb} {count} {threads}"));
+            icon_button("linked", icon, "Linked threads", cx)
+                .xsmall()
+                .when(!open, |b| b.label(count.to_string()))
+                .accessibility_label(says.clone())
+                .aria_expanded(open)
+                .tooltip(says)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.state.update(cx, |s, cx| s.collapse(id, open, cx));
+                }))
+        });
         let end = if self.hovered == Some(id) {
             let sure = self.confirming == Some(id);
             let pencil = Icon::default().data(include_bytes!("../../assets/pencil.svg"));
@@ -131,13 +210,14 @@ impl Sidebar {
                 }));
             h_flex().flex_shrink_0().gap_0p5().child(rename).child(delete)
         } else {
-            h_flex().w_2().flex_shrink_0().justify_center().children(dot(t.status, cx))
+            h_flex().w_2().flex_shrink_0().justify_center().children(dot(status, cx))
         };
         // Not on the whole row, or it would cover the tooltips of the buttons.
         let text = text.id("text").tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
         row.on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.show(Some(id), cx))))
             .child(text.flex_1().min_w_0())
             .child(end)
+            .children(fold) // last, so the buttons that come with the pointer don't move it
             .into_any_element()
     }
 
@@ -145,19 +225,21 @@ impl Sidebar {
         let s = self.state.read(cx);
         // shortcut: lays out every row on each draw (4 ms for 500), use the kit's virtual list for thousands.
         let mut list = v_flex().id("threads").role(Role::Navigation).aria_label("Threads").px_2().pb_2();
+        let families = families(&s.threads);
         for (status, name) in
             [(Status::Permission, "Needs you"), (Status::Working, "Working"), (Status::Idle, "Recent")]
         {
-            let rows: Vec<_> = s.threads.iter().filter(|t| t.status == status).collect();
+            let rows: Vec<_> = families.iter().filter(|f| f.status == status).collect();
             if rows.is_empty() {
                 continue;
             }
-            let name = if status == Status::Idle { name.into() } else { format!("{name} {}", rows.len()) };
+            let count: usize = rows.iter().map(|f| f.count(&[status])).sum();
+            let name = if status == Status::Idle { name.into() } else { format!("{name} {count}") };
             let name = SharedString::from(name);
             let heading = div().id(name.clone()).test_support().role(Role::Heading).aria_level(2);
             let heading = heading.aria_label(name.clone()).px_2().pt_3().pb_1().text_size(px(11.));
             list = list.child(heading.text_color(Palette::of(cx).faint).child(name));
-            list = list.children(rows.into_iter().map(|t| self.row(t, cx)));
+            list = list.children(rows.into_iter().map(|f| self.family(f, None, cx)));
         }
         list
     }
@@ -199,5 +281,49 @@ impl Render for Sidebar {
         side.child(div().px_2().child(new))
             .child(div().flex_1().min_h_0().mt_1().child(self.threads(cx).size_full().overflow_y_scrollbar()))
             .child(h_flex().p_2().justify_end().child(gear))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Family, families};
+    use casper_core::agent::Provider;
+    use casper_core::store::Thread;
+    use casper_core::threads::{Status, Summary};
+
+    #[test]
+    fn linked_threads_are_listed_under_their_parent() {
+        let thread = |id, parent, status| Summary {
+            thread: Thread {
+                id,
+                title: String::new(),
+                folder: String::new(),
+                provider: Provider::Claude,
+                model: String::new(),
+                machine_id: 1,
+                parent,
+                session: None,
+            },
+            status,
+            last: None,
+            failed: false,
+            away: false,
+        };
+        let (wait, work, idle) = (Status::Permission, Status::Working, Status::Idle);
+        // 5 came out of 2, which came out of 1. 9 lost its parent.
+        let threads = [
+            thread(5, Some(2), wait),
+            thread(4, None, work),
+            thread(3, Some(1), idle),
+            thread(9, Some(8), idle),
+            thread(2, Some(1), idle),
+            thread(1, None, work),
+        ];
+        let all = families(&threads);
+        let ids = |f: &[Family]| f.iter().map(|f| f.top.thread.id).collect::<Vec<_>>();
+        assert_eq!(ids(&all), [1, 4, 9], "a family is where its highest thread is");
+        assert_eq!((ids(&all[0].linked), ids(&all[0].linked[0].linked)), (vec![2, 3], vec![5]));
+        assert!(all.iter().map(|f| f.status).eq([wait, work, idle]), "the most urgent one counts");
+        assert_eq!((all[0].count(&[wait]), all[0].count(&[wait, work, idle])), (1, 4));
     }
 }

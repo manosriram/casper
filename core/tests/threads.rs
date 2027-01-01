@@ -491,6 +491,120 @@ async fn lists_what_each_cli_offers() {
     assert!(found.iter().all(|p| p.version.as_deref() == Some("9.9.9") && p.problem.is_none()));
 }
 
+/// A machine whose connections can be cut.
+struct Far {
+    host: String,
+    machine: i64,
+}
+
+impl Far {
+    fn new(c: &Casper, name: &str) -> Self {
+        let host = format!("{name}-{}.ts.net", std::process::id());
+        let machine = c.m.add_machine(name, &host, "dev", None, "server").unwrap().id;
+        Self { host, machine }
+    }
+
+    fn home() -> PathBuf {
+        std::env::temp_dir().join("casper-remote-home")
+    }
+
+    fn down(&self) -> PathBuf {
+        Self::home().join(format!("down-{}", self.host))
+    }
+
+    /// Ends the connections there are, and refuses new ones.
+    fn cut(&self) {
+        std::fs::write(self.down(), "").unwrap();
+        let found = std::process::Command::new("pgrep").args(["-f", &format!("ssh-to-{}", self.host)]).output().unwrap();
+        let found = String::from_utf8(found.stdout).unwrap();
+        assert!(!found.is_empty(), "there's a connection to cut");
+        for pid in found.lines() {
+            std::process::Command::new("/bin/kill").args(["-9", "--", &format!("-{pid}")]).status().unwrap();
+        }
+    }
+
+    fn back(&self) {
+        std::fs::remove_file(self.down()).unwrap();
+    }
+
+    async fn start(&self, c: &Casper, text: &str) -> i64 {
+        let dir = c.dir.to_str().unwrap();
+        c.m.create(dir, Provider::Claude, "opus", text, vec![], Some(self.machine)).await.unwrap().thread.id
+    }
+}
+
+/// How many fake CLIs run in `dir`. Nothing else does.
+fn running(dir: &Path) -> usize {
+    let out = std::process::Command::new("lsof").args(["-a", "-d", "cwd", "-Fn", "-c", "node"]).output().unwrap();
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.ends_with(name)).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_agent_carries_on_without_a_connection() {
+    let c = launch(&folder(), fake());
+    let far = Far::new(&c, "far");
+    let id = far.start(&c, "slow").await;
+    c.until_text(id, "one").await;
+    far.cut();
+    tokio::time::sleep(Duration::from_millis(2500)).await; // it says the rest meanwhile
+    assert_eq!(c.status(id), Status::Working, "casper doesn't know yet");
+    far.back();
+    c.until(id, Status::Idle).await;
+    assert_eq!(c.find(id, "text").body["text"], "one two three", "nothing is missing or there twice");
+
+    // What's decided without a connection gets there later, once.
+    c.m.send(id, "edit", vec![]).await.unwrap();
+    c.until(id, Status::Permission).await;
+    far.cut();
+    c.m.answer(id, c.find(id, "permission").id, true).unwrap();
+    let away = |c: &Casper| c.m.threads().unwrap()[0].away;
+    for _ in 0..300 {
+        if away(&c) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(away(&c), "after a while, the user hears of it");
+    assert_eq!(std::fs::read_to_string(c.dir.join("a.txt")).unwrap(), "hello\n");
+    far.back();
+    c.until(id, Status::Idle).await;
+    assert!(!away(&c));
+    assert_eq!(std::fs::read_to_string(c.dir.join("a.txt")).unwrap(), "goodbye\n");
+    assert_eq!(c.find(id, "text").body["text"], "All done.");
+    assert_eq!(c.starts().len(), 1, "it was the same process all along");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_agents_are_ended_even_if_that_has_to_wait() {
+    let dir = folder();
+    let c = launch(&dir, fake());
+    let far = Far::new(&c, "farther");
+    let id = far.start(&c, "hang").await;
+    c.until_text(id, "partial").await;
+    far.cut();
+    c.m.delete_thread(id).unwrap();
+    c.m.sweep().await;
+    assert_eq!(running(&dir), 1, "it can't be reached");
+
+    // Not even by the next casper, until the machine is back.
+    drop(c);
+    let c = launch(&dir, fake());
+    far.back();
+    c.m.sweep().await;
+    assert_eq!(running(&dir), 0);
+
+    // One that stops by itself says why, and quitting ends the others.
+    let id = far.start(&c, "crash").await;
+    c.until(id, Status::Idle).await;
+    assert_eq!(c.find(id, "note").body["text"], "out of memory");
+    let id = far.start(&c, "hang").await;
+    c.until_text(id, "partial").await;
+    assert_eq!(running(&dir), 1);
+    c.m.shutdown();
+    assert_eq!(running(&dir), 0);
+}
+
 #[test]
 fn opens_a_database_from_before_other_clis() {
     let file = folder().join("old.db");

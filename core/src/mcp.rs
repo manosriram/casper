@@ -145,7 +145,7 @@ pub fn set_secret(account: &str, value: &str) -> Result<(), String> {
     }
 }
 
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     let mut buf = [0u8; 16];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         use std::io::Read as _;

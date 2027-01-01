@@ -232,19 +232,11 @@ impl Provider {
         }
     }
 
-    /// The CLI, ready to run on `machine` inside `folder` with `args`, optionally connected to casper's loopback MCP server.
-    pub fn command_on(
-        self,
-        machine: &Machine,
-        path: &str,
-        folder: &str,
-        args: &[String],
-        mcp: Option<(&str, &str, u16)>,
-    ) -> Result<Command, String> {
-        let mut full_args = args.to_vec();
-        let mcp_pair = mcp.map(|(u, t, _)| (u, t));
+    /// The CLI's arguments, with casper's MCP server, as its address and token, for the one that gets it there.
+    fn with_mcp(self, args: &[String], mcp: Option<(&str, &str)>) -> Vec<String> {
+        let mut all = args.to_vec();
         if self == Self::Claude
-            && let Some((url, token)) = mcp_pair
+            && let Some((url, token)) = mcp
         {
             let cfg = json!({
                 "mcpServers": {
@@ -255,20 +247,33 @@ impl Provider {
                     }
                 }
             });
-            full_args.push("--mcp-config".into());
-            full_args.push(cfg.to_string());
+            all.push("--mcp-config".into());
+            all.push(cfg.to_string());
         }
-        if machine.is_local {
-            let mut cmd = self.command(path)?;
-            match self {
-                Self::Claude => {}
-                Self::OpenCode => drop(cmd.env("OPENCODE_CONFIG_CONTENT", opencode_config(mcp_pair))),
-                Self::Antigravity => antigravity_asks(mcp_pair)?,
-            }
-            cmd.args(&full_args).current_dir(folder);
-            return Ok(cmd);
+        all
+    }
+
+    /// The CLI, ready to run here inside `folder`.
+    pub fn command_in(
+        self,
+        path: &str,
+        folder: &str,
+        args: &[String],
+        mcp: Option<(&str, &str)>,
+    ) -> Result<Command, String> {
+        let mut cmd = self.command(path)?;
+        match self {
+            Self::Claude => {}
+            Self::OpenCode => drop(cmd.env("OPENCODE_CONFIG_CONTENT", opencode_config(mcp))),
+            Self::Antigravity => antigravity_asks(mcp)?,
         }
-        let oc_cfg = opencode_config(mcp_pair);
+        cmd.args(self.with_mcp(args, mcp)).current_dir(folder);
+        Ok(cmd)
+    }
+
+    /// The shell command that runs the CLI inside `folder` on another machine.
+    pub fn remote_script(self, folder: &str, args: &[String], mcp: Option<(&str, &str)>) -> String {
+        let oc_cfg = opencode_config(mcp);
         let mut env: Vec<(&str, &str)> = vec![];
         let mut pre = String::new();
         match self {
@@ -276,7 +281,7 @@ impl Provider {
             Self::OpenCode => env.push(("OPENCODE_CONFIG_CONTENT", &oc_cfg)),
             Self::Antigravity => {
                 let mut settings = json!({ "permissions": { "ask": ["write_file(*)"] } });
-                if let Some((url, token)) = mcp_pair {
+                if let Some((url, token)) = mcp {
                     settings["mcpServers"] = json!({
                         "casper": {
                             "httpUrl": url,
@@ -290,8 +295,8 @@ impl Provider {
                 );
             }
         }
-        let script = format!("{pre}{}", machines::remote_exec_script(Some(folder), &env, self.bin(), &full_args));
-        Ok(machines::ssh_command_with_tunnel(machine, path, &script, mcp.map(|(_, _, p)| p)))
+        let args = self.with_mcp(args, mcp);
+        format!("{pre}{}", machines::remote_exec_script(Some(folder), &env, self.bin(), &args))
     }
 
     /// Asks the CLI on `machine` for its version and models.

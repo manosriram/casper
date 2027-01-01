@@ -52,7 +52,7 @@ pub struct Item {
 pub struct Store(Connection);
 
 /// One step per database version. Never change a step that has shipped; add another.
-const MIGRATIONS: [&str; 4] = [
+const MIGRATIONS: [&str; 5] = [
     "
     CREATE TABLE threads (
         id INTEGER PRIMARY KEY,
@@ -89,6 +89,8 @@ const MIGRATIONS: [&str; 4] = [
         url TEXT NOT NULL DEFAULT '',
         user TEXT NOT NULL DEFAULT ''
     );",
+    // Agents that may still run on another machine.
+    "CREATE TABLE runs (key TEXT PRIMARY KEY, machine_id INTEGER NOT NULL);",
 ];
 
 const COLUMNS: &str = "id, title, folder, model, session, provider, parent, machine_id";
@@ -265,6 +267,21 @@ impl Store {
         self.0
             .execute("UPDATE threads SET used = (SELECT MAX(used) + 1 FROM threads) WHERE id = ?1", [id])?;
         Ok(())
+    }
+
+    pub fn add_run(&self, key: &str, machine: i64) -> Result<()> {
+        self.0.execute("INSERT INTO runs (key, machine_id) VALUES (?1, ?2)", params![key, machine])?;
+        Ok(())
+    }
+
+    /// The agents that may still run on other machines, each with its machine.
+    pub fn runs(&self) -> Result<Vec<(String, i64)>> {
+        let mut all = self.0.prepare("SELECT key, machine_id FROM runs")?;
+        all.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    pub fn remove_runs(&self, keys: &[String]) -> Result<()> {
+        keys.iter().try_for_each(|k| self.0.execute("DELETE FROM runs WHERE key = ?1", [k]).map(drop))
     }
 
     pub fn set_model(&self, id: i64, model: &str) -> Result<()> {

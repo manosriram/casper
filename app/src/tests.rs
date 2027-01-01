@@ -474,6 +474,41 @@ fn a_turn_streams_stops_and_is_handed_over(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn linked_threads_can_be_hidden_under_their_parent(cx: &mut TestAppContext) {
+    let dir = folder();
+    let mut c = launch(dir.clone(), cx);
+    c.models();
+    let parent = c.create("one");
+    c.status(parent, Status::Idle);
+    assert!(!c.sees("linked"), "there's nothing to hide");
+    c.show(parent);
+    c.write("@two edit");
+    c.press("enter");
+    c.until("a linked thread", |s| s.threads.iter().any(|t| t.thread.parent == Some(parent)));
+    let child = c.state.read_with(c.cx, |s, _| s.threads.iter().find(|t| t.thread.parent == Some(parent)).unwrap().thread.id);
+    let listed = |c: &mut Casper, id: i64| c.with(|w, _| w.try_find(("thread", id as u64)).is_some());
+    assert!(listed(&mut c, parent) && listed(&mut c, child));
+
+    assert_eq!(c.label("linked"), "Hide 1 linked thread");
+    c.click("linked");
+    assert!(listed(&mut c, parent) && !listed(&mut c, child));
+    assert_eq!(c.label("linked"), "Show 1 linked thread");
+    assert_eq!(c.state.read_with(c.cx, |s, _| s.current), Some(parent), "hiding them opens nothing");
+    let again = c.cx.update(|cx| State::open(&dir, fake(), cx).unwrap());
+    assert_eq!(c.cx.update(|cx| again.read(cx).prefs.collapsed.clone()), [parent]);
+
+    // Opening one from a card in the chat lists it again.
+    c.show(child);
+    assert!(listed(&mut c, child));
+
+    c.click("linked");
+    c.state.update(c.cx, |s, cx| s.delete(parent, cx));
+    c.until("deleted", |s| s.threads.len() == 1);
+    assert!(listed(&mut c, child), "it stands on its own now");
+    assert!(c.state.read_with(c.cx, |s, _| s.prefs.collapsed.is_empty()));
+}
+
+#[gpui_kit::test]
 fn the_first_thread_starts_from_an_empty_window(cx: &mut TestAppContext) {
     let mut c = launch(folder(), cx);
     assert!(c.sees("message") && !c.sees("transcript"));

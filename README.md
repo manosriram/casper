@@ -15,7 +15,7 @@ casper brings Claude Code, OpenCode and Antigravity into a single chat interface
 - **Structured output.** Messages, tool calls and file diffs are rendered natively instead of as terminal output.
 - **Explicit permissions.** Review the exact command or edit before approving or denying it.
 - **Agents that ask other agents.** Mention a model or a machine, such as `@opus` or `@homelab`, and the agent you're talking to gives it a job in a linked thread that knows the conversation. It can give several at once, waits for all of them, and answers you with the results.
-- **Remote machines.** Run agents on any host reachable over Tailscale and SSH. Only the agent CLI is required on the host.
+- **Remote machines.** Run agents on any host reachable over Tailscale and SSH. Only the agent CLI is required on the host. They carry on when the connection drops, such as while your laptop sleeps, and casper catches up when it's back.
 - **Shared integrations.** Connect a service once and make it available to every agent through MCP.
 - **Live preview.** View the application an agent is building next to the conversation.
 

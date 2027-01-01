@@ -141,12 +141,13 @@ impl State {
         }))
     }
 
-    /// Starts the MCP server, ends idle agents from time to time, and asks the machines how they are.
+    /// Starts the MCP server, ends idle and left behind agents from time to time, and asks the machines how they are.
     pub fn start(&mut self, cx: &mut Context<Self>) {
         let core = self.core.clone();
         tokio().spawn(async move {
             report(core.start_mcp().await);
             loop {
+                core.sweep().await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 core.reap(IDLE);
             }
@@ -397,6 +398,7 @@ impl State {
         self.items.clear();
         cx.emit(Change::All);
         let Some(id) = id else { return };
+        self.reveal(id, cx);
         let (tell, mut news) = mpsc::unbounded_channel();
         let _ = self.wanted.send((id, tell));
         self.updates = Some(cx.spawn(async move |this, cx| {
@@ -500,6 +502,27 @@ impl State {
     }
 
     /// The core announces the new title, so there's nothing to update here.
+    /// Lists the threads linked to `id` in the sidebar, or hides them.
+    pub fn collapse(&mut self, id: i64, hide: bool, cx: &mut Context<Self>) {
+        self.set(
+            |p| {
+                p.collapsed.retain(|c| *c != id);
+                p.collapsed.extend(hide.then_some(id));
+            },
+            cx,
+        );
+    }
+
+    /// Lists a thread that's hidden under the one it came from.
+    fn reveal(&mut self, mut id: i64, cx: &mut Context<Self>) {
+        while let Some(parent) = self.threads.iter().find(|t| t.thread.id == id).and_then(|t| t.thread.parent) {
+            if self.prefs.collapsed.contains(&parent) {
+                self.collapse(parent, false, cx);
+            }
+            id = parent;
+        }
+    }
+
     pub fn rename(&self, id: i64, title: String) {
         let core = self.core.clone();
         tokio().spawn(async move { report(core.rename_thread(id, &title)) });
@@ -511,6 +534,9 @@ impl State {
             Ok(()) => drop(this.update(cx, |this, cx| {
                 this.threads.retain(|t| t.thread.id != id);
                 this.drafts.remove(&Some(id));
+                if this.prefs.collapsed.contains(&id) {
+                    this.collapse(id, false, cx); // a new thread can get the same number
+                }
                 if this.current == Some(id) {
                     this.show(None, cx);
                 }

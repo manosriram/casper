@@ -59,4 +59,9 @@ export PATH="$BIN_DIR:$PATH"
 # Its own home folder, so nothing runs in the real one.
 export HOME="${TMPDIR:-/tmp}/casper-remote-home"
 mkdir -p "$HOME"
-exec /bin/sh -c "PATH=\"$BIN_DIR:\$PATH\"; $CMD"
+# Tests cut a machine off with this file, and find its connections by the name in their command.
+if [ -e "$HOME/down-${TARGET#*@}" ]; then
+  echo "ssh: connect to host $TARGET port 22: Operation timed out" >&2
+  exit 255
+fi
+exec /bin/sh -c ": ssh-to-${TARGET#*@}; PATH=\"$BIN_DIR:\$PATH\"; $CMD"

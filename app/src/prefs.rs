@@ -32,6 +32,8 @@ pub struct Prefs {
     pub sidebar: bool,
     /// Its width, in pixels.
     pub sidebar_width: f32,
+    /// Threads whose linked ones are hidden in the sidebar.
+    pub collapsed: Vec<i64>,
     /// The model new threads start with, or `None` for the last one used.
     pub start: Option<(Provider, String)>,
     /// The machine new threads start on, or `None` for this one.
@@ -56,6 +58,7 @@ impl Default for Prefs {
             size: 14,
             sidebar: true,
             sidebar_width: 240.,
+            collapsed: vec![],
             start: None,
             default_machine: None,
             off: vec![],

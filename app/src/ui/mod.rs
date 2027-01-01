@@ -193,16 +193,17 @@ impl Render for Shell {
             h1.min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight(550.)).child(title)
         });
         let machine = thread.and_then(|t| s.machine(t.thread.machine_id)).map(|m| {
+            let online = m.online && !s.thread().is_some_and(|t| t.away);
             let state = state.clone();
             let name = SharedString::from(format!("@{}", m.machine.name));
-            let on = online_dot(m.online, cx);
+            let on = online_dot(online, cx);
             button("machine")
                 .flex_shrink_0()
                 .custom(ButtonCustomVariant::new(cx).color(cx.theme().accent).foreground(cx.theme().muted_foreground))
                 .xsmall()
                 .rounded(px(99.))
                 .px_2()
-                .accessibility_label(format!("{name}, {}", if m.online { "online" } else { "offline" }))
+                .accessibility_label(format!("{name}, {}", if online { "online" } else { "offline" }))
                 .tooltip("Open machine settings")
                 .child(h_flex().gap_1p5().text_size(px(12.)).child(on).child(name))
                 .on_click(move |_, _, cx| state.update(cx, |s, cx| s.show_settings(Some(Page::Machines), cx)))

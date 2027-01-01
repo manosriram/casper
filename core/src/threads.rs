@@ -2,8 +2,9 @@
 
 use crate::agent::{Agent, Event, Info, Provider, SESSION_LOST, own_session};
 use crate::machines::{self, MachineStatus};
-use crate::mcp::{self, IntegrationConfig, IntegrationInfo, McpServer};
+use crate::mcp::{self, IntegrationConfig, IntegrationInfo, McpServer, random_token};
 use crate::preview::{self, PreviewTarget, Previews};
+use crate::remote::{self, News, Run};
 use crate::store::{Item, Machine, Store, Thread};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{OnceCell, mpsc};
 use tokio::time::{sleep, timeout};
@@ -34,6 +35,8 @@ pub struct Summary {
     pub last: Option<String>,
     /// Whether a linked thread ended with an error, which `last` then is.
     pub failed: bool,
+    /// Its machine can't be reached right now. The agent carries on there.
+    pub away: bool,
 }
 
 /// A model a message is addressed to with `@handle`, optionally targeting another machine.
@@ -98,7 +101,12 @@ type Res<T> = Result<T, String>;
 struct Live {
     /// Tells this process from an earlier one of the same thread.
     generation: u64,
-    pid: i32,
+    /// The process, if it runs here.
+    pid: Option<i32>,
+    /// Where it runs otherwise.
+    run: Option<Run>,
+    /// Its machine can't be reached right now.
+    away: bool,
     agent: Box<dyn Agent>,
     stdin: mpsc::UnboundedSender<Value>,
     busy: bool,
@@ -159,7 +167,9 @@ impl State {
         let failure = thread.parent.and_then(|_| self.store.failure(thread.id).ok().flatten());
         let failed = failure.is_some();
         let last = failure.or_else(|| thread.parent.and_then(|_| self.store.last_text(thread.id).ok().flatten()));
-        Summary { status: self.status(thread.id), last: last.map(|t| t.chars().take(300).collect()), failed, thread }
+        let away = self.live.get(&thread.id).is_some_and(|l| l.away);
+        let last = last.map(|t| t.chars().take(300).collect());
+        Summary { status: self.status(thread.id), last, failed, away, thread }
     }
 
     fn show(&self, id: i64, update: Update) {
@@ -319,11 +329,17 @@ impl State {
 
     fn kill(&mut self, id: i64) {
         if let Some(l) = self.live.remove(&id) {
-            signal(l.pid, libc::SIGTERM);
-            tokio::spawn(async move {
-                sleep(Duration::from_secs(3)).await;
-                signal(l.pid, libc::SIGKILL);
-            });
+            if let Some(pid) = l.pid {
+                signal(pid, libc::SIGTERM);
+                tokio::spawn(async move {
+                    sleep(Duration::from_secs(3)).await;
+                    signal(pid, libc::SIGKILL);
+                });
+            }
+            if let Some(r) = l.run {
+                // If this doesn't get there, `sweep` ends it later.
+                std::thread::spawn(move || remote::end(&r.machine, &r.path, &[r.key], Duration::from_secs(12)));
+            }
             if l.busy {
                 report(self.settle(id, Some("It was ended before it was done.".into())));
             }
@@ -1133,19 +1149,33 @@ impl Manager {
     pub fn shutdown(&self) {
         self.previews.close_all();
         let path = self.path.get().cloned().unwrap_or_default();
-        let remotes = {
+        let (runs, remotes) = {
             let mut s = self.lock();
+            let mut runs: HashMap<i64, Vec<Run>> = HashMap::new();
             for id in s.live.keys().copied().collect::<Vec<_>>() {
                 if let Some(l) = s.live.get_mut(&id) {
                     l.stopping = true;
                 }
                 report(s.finish(id, None));
                 if let Some(l) = s.live.remove(&id) {
-                    signal(l.pid, libc::SIGTERM);
+                    l.pid.into_iter().for_each(|pid| signal(pid, libc::SIGTERM));
+                    l.run.into_iter().for_each(|r| runs.entry(r.machine.id).or_default().push(r));
                 }
             }
-            s.store.machines().unwrap_or_default().into_iter().filter(|m| !m.is_local).collect::<Vec<_>>()
+            let all = s.store.machines().unwrap_or_default();
+            (runs, all.into_iter().filter(|m| !m.is_local).collect::<Vec<_>>())
         };
+        // Quitting waits for this, so not for long. What's left is ended when casper runs again.
+        std::thread::scope(|all| {
+            for runs in runs.values() {
+                all.spawn(|| {
+                    let keys: Vec<String> = runs.iter().map(|r| r.key.clone()).collect();
+                    if remote::end(&runs[0].machine, &path, &keys, Duration::from_secs(3)) {
+                        report(self.lock().store.remove_runs(&keys).map_err(err));
+                    }
+                });
+            }
+        });
         for m in remotes {
             machines::close_control(&m, &path);
         }
@@ -1168,32 +1198,36 @@ impl Manager {
             .get()
             .filter(|m| m.has_enabled())
             .map(|m| (m.url(), m.token.clone(), m.port));
-        let mcp_ref = mcp_conn.as_ref().map(|(u, tok, p)| (u.as_str(), tok.as_str(), *p));
-        let mut child = t
-            .provider
-            .command_on(&machine, path, &t.folder, &args, mcp_ref)?
-            .spawn()
-            .map_err(|e| format!("Couldn't start {name}: {e}"))?;
-        let (Some(mut stdin), Some(stdout), Some(mut stderr), Some(pid)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take(), child.id())
-        else {
-            return Err(format!("Couldn't start {name}."));
-        };
-
-        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
-        tokio::spawn(async move {
-            while let Some(m) = rx.recv().await {
-                if stdin.write_all(format!("{m}\n").as_bytes()).await.is_err() {
-                    break;
-                }
-            }
-        });
+        let mcp = mcp_conn.as_ref().map(|(u, tok, _)| (u.as_str(), tok.as_str()));
+        let (tx, rx) = mpsc::unbounded_channel::<Value>();
         s.generation += 1;
         let generation = s.generation;
+        let (pid, run) = if machine.is_local {
+            let cmd = t.provider.command_in(path, &t.folder, &args, mcp)?;
+            (Some(self.run_here(id, generation, cmd, rx, name)?), None)
+        } else {
+            let run = Run {
+                key: random_token(),
+                machine,
+                path: path.into(),
+                agent: t.provider.remote_script(&t.folder, &args, mcp),
+                port: mcp_conn.as_ref().map(|m| m.2),
+            };
+            s.store.add_run(&run.key, run.machine.id).map_err(err)?;
+            let this = self.clone();
+            tokio::spawn(run.clone().follow(rx, move |news| match news {
+                News::Said(m) => this.received(id, generation, &m),
+                News::Away(away) => this.away(id, generation, away),
+                News::Ended(said) => this.exited(id, generation, said, name),
+            }));
+            (None, Some(run))
+        };
         let mut live = Live {
             generation,
             agent,
-            pid: pid as i32,
+            pid,
+            run,
+            away: false,
             stdin: tx,
             busy: false,
             stopping: false,
@@ -1204,7 +1238,31 @@ impl Manager {
         };
         live.tell(|a| a.begin());
         s.live.insert(id, live);
+        Ok(())
+    }
 
+    /// Runs a CLI on this machine, and returns its process id.
+    fn run_here(
+        self: &Arc<Self>,
+        id: i64,
+        generation: u64,
+        mut cmd: Command,
+        mut told: mpsc::UnboundedReceiver<Value>,
+        name: &'static str,
+    ) -> Res<i32> {
+        let mut child = cmd.spawn().map_err(|e| format!("Couldn't start {name}: {e}"))?;
+        let (Some(mut stdin), Some(stdout), Some(stderr), Some(pid)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take(), child.id())
+        else {
+            return Err(format!("Couldn't start {name}."));
+        };
+        tokio::spawn(async move {
+            while let Some(m) = told.recv().await {
+                if stdin.write_all(format!("{m}\n").as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
         let this = self.clone();
         let out = tokio::spawn(async move {
             let (mut out, mut line) = (BufReader::new(stdout), Vec::new());
@@ -1215,24 +1273,55 @@ impl Manager {
                 line.clear();
             }
         });
-        let errors = tokio::spawn(async move {
-            let (mut tail, mut buf) = (Vec::new(), [0; 4096]);
-            while let Ok(n @ 1..) = stderr.read(&mut buf).await {
-                tail.extend_from_slice(&buf[..n]);
-                tail.drain(..tail.len().saturating_sub(4096));
-            }
-            String::from_utf8_lossy(&tail).trim().to_string()
-        });
+        let errors = tokio::spawn(remote::tail(stderr));
         let this = self.clone();
         tokio::spawn(async move {
             let _ = child.wait().await;
             // Read what it said last, without waiting for anything it left running.
             let _ = timeout(Duration::from_secs(1), out).await;
             let said = timeout(Duration::from_secs(1), errors).await.ok().and_then(Result::ok).unwrap_or_default();
-            let error = if said.is_empty() { format!("{name} stopped unexpectedly.") } else { said };
-            this.exited(id, generation, error);
+            this.exited(id, generation, said, name);
         });
-        Ok(())
+        Ok(pid as i32)
+    }
+
+    /// The connection to a thread's machine is gone, or back.
+    fn away(&self, id: i64, generation: u64, away: bool) {
+        let mut s = self.lock();
+        if let Some(l) = s.live.get_mut(&id).filter(|l| l.generation == generation) {
+            l.away = away;
+            self.announce(&s, id);
+        }
+    }
+
+    /// Makes sure that agents casper ended, or left behind when it was cut off, don't run on other machines.
+    pub async fn sweep(&self) {
+        let path = self.path().await;
+        let left = {
+            let s = self.lock();
+            let live: Vec<&String> = s.live.values().filter_map(|l| l.run.as_ref()).map(|r| &r.key).collect();
+            let mut left: HashMap<i64, Vec<String>> = HashMap::new();
+            for (key, machine) in s.store.runs().unwrap_or_default() {
+                if !live.contains(&&key) {
+                    left.entry(machine).or_default().push(key);
+                }
+            }
+            left.into_iter().map(|(id, keys)| (s.store.machine(id), keys)).collect::<Vec<_>>()
+        };
+        for (machine, keys) in left {
+            let ended = match machine {
+                Ok(Some(m)) => {
+                    let (path, keys) = (path.to_string(), keys.clone());
+                    let end = move || remote::end(&m, &path, &keys, Duration::from_secs(12));
+                    tokio::task::spawn_blocking(end).await.unwrap_or(false)
+                }
+                Ok(None) => true, // the machine was removed, so there's no way to it
+                Err(_) => false,
+            };
+            if ended {
+                report(self.lock().store.remove_runs(&keys).map_err(err));
+            }
+        }
     }
 
     fn received(self: &Arc<Self>, id: i64, generation: u64, m: &Value) {
@@ -1251,12 +1340,14 @@ impl Manager {
         self.go_on(&mut s);
     }
 
-    fn exited(self: &Arc<Self>, id: i64, generation: u64, error: String) {
+    /// `said` is the last of what it wrote to stderr.
+    fn exited(self: &Arc<Self>, id: i64, generation: u64, said: String, name: &str) {
         let mut s = self.lock();
         if s.live.get(&id).is_none_or(|l| l.generation != generation) {
             return; // casper ended it
         }
         self.watch(&mut s, id, |s| {
+            let error = if said.is_empty() { format!("{name} stopped unexpectedly.") } else { said };
             report(s.finish(id, Some(error)));
             s.live.remove(&id);
         });

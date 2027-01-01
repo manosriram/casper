@@ -60,6 +60,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     use("t2", "Bash", { command: "sleep 100" });
     event({ type: "content_block_start", content_block: { type: "text", text: "" } });
     event({ type: "content_block_delta", delta: { type: "text_delta", text: "partial" } });
+  } else if (text === "slow") {
+    event({ type: "content_block_start", content_block: { type: "text", text: "" } });
+    ["one ", "two ", "three"].forEach((text, n) => setTimeout(() => {
+      event({ type: "content_block_delta", delta: { type: "text_delta", text } });
+      if (n === 2) event({ type: "content_block_stop" }), done();
+    }, n * 1000));
   } else if (text === "crash") {
     console.error("out of memory");
     process.exit(1);
