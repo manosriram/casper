@@ -44,6 +44,8 @@ pub struct Prefs {
     pub programs: Vec<(Provider, PathBuf)>,
     /// Whether Live Preview opens when an agent starts a dev server.
     pub auto_preview: bool,
+    /// Whether Claude and Antigravity threads run in their auto mode, asking only before what's risky.
+    pub auto_mode: bool,
     /// The width of Live Preview, in pixels.
     pub preview_width: f32,
     /// Asking the machines takes seconds, so their last answer shows until there's a new one.
@@ -64,6 +66,7 @@ impl Default for Prefs {
             off: vec![],
             programs: vec![],
             auto_preview: true,
+            auto_mode: false,
             preview_width: 432.,
             machines: vec![],
         }

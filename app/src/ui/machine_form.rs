@@ -180,7 +180,7 @@ impl Render for MachineForm {
         });
         let setup = new.then(|| {
             div().text_size(px(12.)).child(
-                "casper also installs the agents you use on this Mac, and opens your browser to sign in to the ones that need it.",
+                "casper checks which agents it has. Its row then offers to install or sign in to the ones that need it.",
             )
         });
         let error = self.error.clone().map(|e| {

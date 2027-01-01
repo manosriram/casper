@@ -40,7 +40,8 @@ impl Agent for Claude {
     }
 }
 
-pub fn args(model: &str, session: Option<&str>, mcp: Option<(&str, &str)>) -> Vec<String> {
+/// With `auto`, Claude runs what its classifier deems safe and asks casper only for the rest.
+pub fn args(model: &str, session: Option<&str>, mcp: Option<(&str, &str)>, auto: bool) -> Vec<String> {
     let mut a: Vec<String> = [
         "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
         "--include-partial-messages", "--permission-prompt-tool", "stdio",
@@ -49,6 +50,9 @@ pub fn args(model: &str, session: Option<&str>, mcp: Option<(&str, &str)>) -> Ve
     ]
     .map(String::from)
     .into();
+    if auto {
+        a.extend(["--permission-mode".into(), "auto".into()]);
+    }
     if let Some(s) = session {
         a.extend(["--resume".into(), s.into()]);
     }
@@ -186,6 +190,12 @@ fn patch(result: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_mode_is_asked_for() {
+        let mode = |auto| super::args("opus", None, None, auto).windows(2).any(|w| w == ["--permission-mode", "auto"]);
+        assert!(mode(true) && !mode(false));
+    }
 
     fn listed(models: Value) -> Vec<(String, String, Option<String>)> {
         let m = json!({ "response": { "response": { "models": models } } });

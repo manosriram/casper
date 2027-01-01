@@ -370,6 +370,9 @@ pub async fn install_cli(m: &Machine, path: &str, provider: Provider) -> Result<
 pub fn remote_exec_script(folder: Option<&str>, env: &[(&str, &str)], bin: &str, args: &[String]) -> String {
     let mut parts = vec![
         r#"export PATH="$PATH:$HOME/.local/bin:$HOME/.claude/bin:$HOME/.opencode/bin:$HOME/.agy/bin:/opt/homebrew/bin:/usr/local/bin""#.to_string(),
+        // As when casper signed them in, which has to hide SSH. agy keeps its login elsewhere over SSH, so it would
+        // say it's signed out.
+        "unset SSH_CONNECTION SSH_CLIENT SSH_TTY".to_string(),
     ];
     if let Some(dir) = folder {
         parts.push(format!("cd {} || exit 1", shell_quote(dir)));

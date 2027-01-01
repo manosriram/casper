@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -149,6 +150,8 @@ pub struct Manager {
     path: OnceCell<String>,
     mcp: OnceCell<McpServer>,
     previews: Previews,
+    /// Whether Claude decides itself which tools are safe to run, as in its auto mode.
+    auto: AtomicBool,
 }
 
 /// What the ids of casper's own permission requests start with.
@@ -490,7 +493,13 @@ impl Manager {
             path: OnceCell::new_with(path),
             mcp: OnceCell::new(),
             previews: Previews::new(),
+            auto: AtomicBool::new(false),
         })
+    }
+
+    /// Claude and Antigravity threads that start from now on run in auto mode, or ask for every tool.
+    pub fn set_auto(&self, on: bool) {
+        self.auto.store(on, Ordering::Relaxed);
     }
 
     pub async fn open_preview(&self, machine_id: Option<i64>, port: u16, sub_path: &str) -> Res<PreviewTarget> {
@@ -1300,7 +1309,8 @@ impl Manager {
         let server = self.mcp.get().filter(|m| m.has_enabled());
         let (url, access) = (server.map(McpServer::url), server.map(|m| m.grant(id)));
         let mcp = url.as_deref().zip(access.as_ref().map(|a| a.token.as_str()));
-        let (args, agent) = t.provider.agent(&t.folder, &t.model, t.session.as_deref(), mcp);
+        let auto = self.auto.load(Ordering::Relaxed);
+        let (args, agent) = t.provider.agent(&t.folder, &t.model, t.session.as_deref(), mcp, auto);
         let (tx, rx) = mpsc::unbounded_channel::<Value>();
         s.generation += 1;
         let generation = s.generation;

@@ -200,20 +200,21 @@ impl Provider {
     }
 
     /// The arguments that start a conversation, and the adapter that holds it. `mcp` is the address of casper's MCP server
-    /// and the thread's token for it.
+    /// and the thread's token for it. `auto` is Claude's auto mode.
     pub fn agent(
         self,
         folder: &str,
         model: &str,
         session: Option<&str>,
         mcp: Option<(&str, &str)>,
+        auto: bool,
     ) -> (Vec<String>, Box<dyn Agent>) {
         match self {
-            Self::Claude => (claude::args(model, session, mcp), Box::new(claude::Claude)),
-            Self::OpenCode => (vec!["acp".into()], Box::new(Acp::new(self, folder, model, session, mcp))),
+            Self::Claude => (claude::args(model, session, mcp, auto), Box::new(claude::Claude)),
+            Self::OpenCode => (vec!["acp".into()], Box::new(Acp::new(self, folder, model, session, mcp, auto))),
             Self::Antigravity => {
                 let args = ["acp", "--app-data-dir", ANTIGRAVITY_DATA].map(String::from).into();
-                (args, Box::new(Acp::new(self, folder, model, session, mcp)))
+                (args, Box::new(Acp::new(self, folder, model, session, mcp, auto)))
             }
         }
     }
@@ -302,15 +303,16 @@ impl Provider {
                 models
             }
             Self::OpenCode => {
-                let script = machines::remote_exec_script(None, &[], self.bin(), &["models".into(), "--standalone".into()]);
-                Ok(self
-                    .remote_output(machine, path, &script)
-                    .await?
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| l.contains('/') && !l.contains(char::is_whitespace))
-                    .map(|id| Model { id: id.into(), name: id.rsplit('/').next().unwrap_or(id).into(), alias: None })
-                    .collect())
+                let script = |args: &[&str]| {
+                    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                    machines::remote_exec_script(None, &[], self.bin(), &args)
+                };
+                match opencode_models(&self.remote_output(machine, path, &script(&["models", "--standalone"])).await?) {
+                    none if none.is_empty() => {
+                        Ok(opencode_models(&self.remote_output(machine, path, &script(&["models"])).await?))
+                    }
+                    models => Ok(models),
+                }
             }
             Self::Antigravity => {
                 let script = machines::remote_exec_script(None, &[], self.bin(), &["models".into()]);
@@ -383,6 +385,20 @@ impl Provider {
     }
 
     /// What's said when it isn't signed in.
+    /// What signs it in, run on its machine.
+    pub fn login(self) -> &'static str {
+        match self {
+            Self::Claude => "claude auth login",
+            Self::OpenCode => "opencode auth login",
+            Self::Antigravity => "agy login",
+        }
+    }
+
+    /// Whether casper can sign it in with the browser here.
+    pub fn signs_in_here(self) -> bool {
+        self != Self::OpenCode
+    }
+
     pub fn sign_in(self) -> String {
         format!("{} isn't signed in.", self.name())
     }
@@ -403,15 +419,11 @@ impl Provider {
                 }
                 models
             }
-            // One id per line, such as `opencode-go/glm-5.4`. `--standalone` keeps it from starting a background service.
-            Self::OpenCode => Ok(self
-                .output(path, &["models", "--standalone"])
-                .await?
-                .lines()
-                .map(str::trim)
-                .filter(|l| l.contains('/') && !l.contains(char::is_whitespace))
-                .map(|id| Model { id: id.into(), name: id.rsplit('/').next().unwrap_or(id).into(), alias: None })
-                .collect()),
+            // `--standalone` keeps it from starting a background service, but some versions list nothing with it.
+            Self::OpenCode => match opencode_models(&self.output(path, &["models", "--standalone"]).await?) {
+                none if none.is_empty() => Ok(opencode_models(&self.output(path, &["models"]).await?)),
+                models => Ok(models),
+            },
             // `id<tab>name` per line.
             Self::Antigravity => Ok(self
                 .output(path, &["models"])
@@ -508,4 +520,10 @@ pub fn clip(s: &str) -> String {
 
 pub fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().into()
+}
+
+/// OpenCode's models: one id per line, such as `opencode-go/glm-5.4`.
+fn opencode_models(out: &str) -> Vec<Model> {
+    let ids = out.lines().map(str::trim).filter(|l| l.contains('/') && !l.contains(char::is_whitespace));
+    ids.map(|id| Model { id: id.into(), name: id.rsplit('/').next().unwrap_or(id).into(), alias: None }).collect()
 }

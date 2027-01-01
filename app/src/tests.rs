@@ -626,9 +626,11 @@ fn a_new_machine_is_set_up_and_a_signed_out_cli_is_signed_in(cx: &mut TestAppCon
         let m = s.prefs.machines.iter().find(|m| m.machine.name == name);
         m.and_then(|m| m.providers.iter().find(|p| p.id == Provider::Claude)).map(|p| p.problem.is_none())
     };
-    // Nothing has to be clicked. A cancelled sign-in can be started again.
+    // Its row says what's signed out, and nothing starts by itself. A cancelled sign-in can be started again.
+    c.until("checked", |s| claude(s, "mini") == Some(false));
+    assert!(c.state.read_with(c.cx, |s, _| s.setups.is_empty()));
+    c.click("set-up-claude");
     c.until("the browser", |s| s.setups.values().any(|s| matches!(s, Setup::Browser(_))));
-    assert_eq!(c.state.read_with(c.cx, |s, _| claude(s, "mini")), Some(false));
     let page = c.cx.opened_url();
     c.click("set-up-claude");
     c.until("cancelled", |s| s.setups.is_empty());
@@ -722,6 +724,7 @@ fn settings_change_what_new_threads_start_with(cx: &mut TestAppContext) {
     let id = c.create("one");
     c.status(id, Status::Idle);
     c.command(",");
+    c.click("Appearance");
     c.click("Dark");
     c.click("16");
     c.click("16"); // it stays on

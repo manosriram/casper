@@ -3,7 +3,7 @@
 //! Every call runs on Tokio: some of the core's plain functions spawn tasks, and others block.
 use crate::mentions::Choice;
 use crate::prefs::Prefs;
-use casper_core::agent::{Info, Provider, program};
+use casper_core::agent::{Provider, program};
 use casper_core::machines::MachineStatus;
 use casper_core::mcp::IntegrationInfo;
 use casper_core::preview::PreviewTarget;
@@ -36,8 +36,8 @@ fn report<T>(result: Result<T, String>) {
 /// The pages of Settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Page {
-    Appearance,
     General,
+    Appearance,
     Machines,
     Providers,
     Integrations,
@@ -46,7 +46,7 @@ pub enum Page {
 
 impl Page {
     pub const ALL: [Self; 6] =
-        [Self::Appearance, Self::General, Self::Machines, Self::Providers, Self::Integrations, Self::About];
+        [Self::General, Self::Appearance, Self::Machines, Self::Providers, Self::Integrations, Self::About];
 }
 
 /// What happened to `items`. Several changes can be in there by the time the first of them is heard of.
@@ -67,6 +67,13 @@ pub enum Setup {
     /// Waits for a sign-in with the browser, until this is dropped.
     Browser(#[allow(dead_code)] oneshot::Sender<()>),
     Failed(String),
+}
+
+impl Setup {
+    /// What the user has to do in the browser, while it waits for that.
+    pub fn waiting(&self, cli: Provider) -> Option<String> {
+        matches!(self, Self::Browser(_)).then(|| format!("Sign in to {} with your browser.", cli.name()))
+    }
 }
 
 pub struct State {
@@ -109,9 +116,11 @@ impl State {
         let (tell, mut news) = mpsc::unbounded_channel();
         let store = Store::open(&db).map_err(|e| e.to_string())?;
         let core = Manager::new(store, path, Box::new(move |s| drop(tell.send(s))));
+        let prefs = Prefs::load(&db.with_extension("json"));
+        core.set_auto(prefs.auto_mode);
         let threads = core.threads()?;
         let file = db.with_extension("json");
-        let mut prefs = Prefs::load(&file);
+        let mut prefs = prefs;
         prefs.programs.iter().for_each(|(cli, file)| cli.choose(Some(file.clone())));
         if prefs.machines.is_empty() {
             prefs.machines = core.machines()?.into_iter().map(not_asked_yet).collect();
@@ -218,11 +227,10 @@ impl State {
         })
     }
 
-    /// Adds a machine if `m` has no ID yet (0), or changes one. Then asks it how it is, without waiting for that. A new
-    /// one also gets the CLIs that work here.
+    /// Adds a machine if `m` has no ID yet (0), or changes one. Then asks it how it is and which CLIs it has, without
+    /// waiting for that. Its row offers to install or sign in to the ones it needs.
     pub fn save_machine(&self, m: Machine, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         let (tell, saved) = oneshot::channel();
-        let new = m.id == 0;
         let save = move |core: Arc<Manager>| async move {
             let m = match m.id {
                 0 => core.add_machine(&m.name, &m.host, &m.user, m.port, &m.icon)?,
@@ -236,17 +244,7 @@ impl State {
             done.await?;
             let id = saved.await.map_err(|e| e.to_string())?;
             if let Ok(checked) = this.update(cx, |this, cx| this.check(Some(id), cx)) {
-                cx.spawn(async move |cx| {
-                    report(checked.await);
-                    // One after the other, as each can need the browser.
-                    let missing = this.read_with(cx, |s, _| if new { s.missing(id) } else { vec![] });
-                    for cli in missing.unwrap_or_default() {
-                        if let Ok(ready) = this.update(cx, |s, cx| s.set_up(id, cli, None, cx)) {
-                            ready.await;
-                        }
-                    }
-                })
-                .detach();
+                cx.spawn(async move |_| report(checked.await)).detach();
             }
             Ok(())
         })
@@ -254,15 +252,6 @@ impl State {
 
     pub fn delete_machine(&self, id: i64, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         self.machines(move |core| async move { core.delete_machine(id).map(|()| vec![]) }, cx)
-    }
-
-    /// The CLIs that work here, but not yet on the machine `id`, which has to be online.
-    fn missing(&self, id: i64) -> Vec<Provider> {
-        let here = self.local().map_or(&[][..], |m| &m.providers);
-        let there = self.machine(id).filter(|m| m.online).map_or(&[][..], |m| &m.providers);
-        let needed = |i: &&Info| i.path.is_none() || i.problem.as_ref().is_some_and(|p| i.id.signed_out(p));
-        let works = |cli: &Provider| here.iter().any(|h| h.id == *cli && h.problem.is_none());
-        there.iter().filter(needed).map(|i| i.id).filter(works).collect()
     }
 
     /// Installs a CLI on a machine and signs it in, whichever it needs. `thread` is where it turned out to be signed out.
@@ -420,6 +409,7 @@ impl State {
     /// Changes preferences and saves them.
     pub fn set(&mut self, change: impl FnOnce(&mut Prefs), cx: &mut Context<Self>) {
         change(&mut self.prefs);
+        self.core.set_auto(self.prefs.auto_mode);
         report(self.prefs.save(&self.file).map_err(|e| format!("couldn't save the preferences: {e}")));
         cx.notify();
     }
