@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest # Apple silicon
+          - os: [self-hosted, casper-mac] # our own Mac, Apple silicon. Only tags run here: never give it pull_request jobs, as the repo is public.
           - os: ubuntu-22.04 # older glibc, so the .deb and .AppImage run on more distros
     runs-on: ${{ matrix.os }}
     steps:
