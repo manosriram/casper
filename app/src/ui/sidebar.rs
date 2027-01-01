@@ -1,5 +1,7 @@
 //! The thread list, grouped by status with linked threads under the one they came from, or the pages of Settings.
+use super::transcript::pilled;
 use super::{dot, icon_button, item, machine_card, provider_icon, title_bar};
+use crate::mentions::pieces;
 use crate::prefs::{Density, Theme};
 use crate::state::{Page, State, base, short};
 use crate::theme::Palette;
@@ -100,26 +102,16 @@ impl Sidebar {
         cx.notify();
     }
 
-    /// Where the thread runs: its machine's card when there are several, or else its folder. The text tells them apart.
-    fn place(&self, t: &Summary, cx: &App) -> (String, Option<AnyElement>) {
-        let s = self.state.read(cx);
-        match s.machine(t.thread.machine_id) {
-            Some(m) if s.prefs.machines.len() > 1 => {
-                let card = machine_card(("place", t.thread.id as u64), &m.machine.name, &m.machine.icon, None, cx);
-                (format!("machine {}", m.machine.id), Some(card.into_any_element()))
-            }
-            _ => (base(&t.thread.folder).to_string(), None),
-        }
+    /// What the row says about where the thread runs: its folder. Its machine is in the tooltip.
+    fn place(&self, t: &Summary) -> String {
+        base(&t.thread.folder).to_string()
     }
 
     /// The row of a thread and, unless they're hidden, those of its linked threads. `above` is its parent's place.
     fn family(&self, f: &Family, above: Option<&str>, cx: &Context<Self>) -> Div {
-        let (place, card) = self.place(f.top, cx);
+        let place = self.place(f.top);
         let open = self.state.read(cx).prefs.expanded.contains(&f.top.thread.id);
-        let shown = (above != Some(&place)).then(|| match card {
-            Some(card) => card,
-            None => div().truncate().child(place.clone()).into_any_element(),
-        });
+        let shown = (above != Some(&place)).then(|| div().truncate().child(place.clone()).into_any_element());
         let rows = v_flex().flex_shrink_0().child(self.row(f, open, shown, cx));
         if !open || f.linked.is_empty() {
             return rows;
@@ -143,8 +135,8 @@ impl Sidebar {
             Status::Working => format!("{title}, working"),
             Status::Idle => title.to_string(),
         };
-        let on = s.machine(t.thread.machine_id).map(|m| format!("{} · ", m.machine.name)).unwrap_or_default();
-        let tip = SharedString::from(format!("{title}\n{on}{}", short(&t.thread.folder)));
+        let (state, machine, said) = (self.state.clone(), t.thread.machine_id, title.clone());
+        let (folder, away) = (SharedString::from(short(&t.thread.folder)), t.away);
         let renaming = self.renaming.as_ref().filter(|r| r.0 == id).map(|r| &r.1);
         let row = item(("thread", id as u64), label, current, cx)
             .h(px(if compact { 28. } else { 44. }))
@@ -222,7 +214,26 @@ impl Sidebar {
             h_flex().flex_shrink_0().children(dot(status, cx))
         };
         // Not on the whole row, or it would cover the tooltips of the buttons.
-        let text = text.id("text").tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+        // The title's mentions are cards there, as in messages.
+        let text = text.id("text").tooltip(move |window, cx| {
+            let (state, said, folder) = (state.clone(), said.clone(), folder.clone());
+            Tooltip::element(move |_, cx| {
+                let s = state.read(cx);
+                let title = pilled(&said, pieces(&s.prefs, &said, Some(machine)), cx);
+                // Below it, where it runs: the machine's card, as in the title bar, and the folder.
+                let m = s.machine(machine);
+                let card = m.map(|m| machine_card("machine", &m.machine.name, &m.machine.icon, m.online && !away, cx));
+                let name = m.map_or(0, |m| m.machine.name.chars().count() + 4);
+                let folder_ = div().min_w_0().truncate().text_color(cx.theme().muted_foreground).child(folder.clone());
+                let where_ = h_flex().gap_1p5().text_size(px(12.)).children(card).child(folder_);
+                // Words that wrap only ask for the widest of them, so it's as wide as the title would be.
+                // ponytail: ~7 px a character at this size, measure the text if titles look off.
+                let widest = said.chars().count().max(name + folder.chars().count());
+                let width = (widest as f32 * 7. + 16.).clamp(80., 320.);
+                v_flex().w(px(width)).gap_1().child(title).child(where_)
+            })
+            .build(window, cx)
+        });
         row.on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |s, cx| s.show(Some(id), cx))))
             .child(text.flex_1().min_w_0())
             .child(end)

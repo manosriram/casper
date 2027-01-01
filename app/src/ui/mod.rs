@@ -233,7 +233,7 @@ impl Render for Shell {
             let state = state.clone();
             let folder = SharedString::from(short(&t.thread.folder));
             let said = format!("{}, {}, {folder}", m.machine.name, if online { "online" } else { "offline" });
-            let card = machine_card("machine", &m.machine.name, &m.machine.icon, Some(online), cx)
+            let card = machine_card("machine", &m.machine.name, &m.machine.icon, online, cx)
                 .role(Role::Button)
                 .aria_label(said)
                 .tab_index(0)
@@ -384,12 +384,10 @@ fn item<I: Into<ElementId>, L: Into<SharedString>>(
 }
 
 /// A machine as messages show one they mention: its icon and name in a small card, drawn as the kit draws `InputToken`.
-/// With `online`, a dot inside says whether it is: green or red. `id` has to be unique where it's drawn.
-fn machine_card(id: impl Into<ElementId>, name: &str, icon: &str, online: Option<bool>, cx: &App) -> Stateful<Div> {
-    let dot = online.map(|on| {
-        let dot = div().size(px(6.)).flex_shrink_0().rounded_full();
-        dot.bg(if on { cx.theme().success } else { cx.theme().danger })
-    });
+/// A dot inside says whether it's online: green or red.
+fn machine_card(id: impl Into<ElementId>, name: &str, icon: &str, online: bool, cx: &App) -> Stateful<Div> {
+    let dot = div().size(px(6.)).flex_shrink_0().rounded_full();
+    let dot = dot.bg(if online { cx.theme().success } else { cx.theme().danger });
     h_flex()
         .id(id)
         .flex_shrink_0()
@@ -402,7 +400,7 @@ fn machine_card(id: impl Into<ElementId>, name: &str, icon: &str, online: Option
         .text_color(cx.theme().foreground)
         .child(machine_icon(icon).size_3())
         .child(name.to_string())
-        .children(dot)
+        .child(dot)
 }
 
 fn machine_icon(icon: &str) -> Icon {

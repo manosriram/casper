@@ -320,7 +320,7 @@ fn message(text: String, s: &State, cx: &App) -> Div {
 }
 
 /// `text` with the same pills as the composer. Text can't hold them, so with any, its words flow around them.
-fn pilled(text: &str, pieces: Vec<(std::ops::Range<usize>, Piece)>, cx: &App) -> AnyElement {
+pub(super) fn pilled(text: &str, pieces: Vec<(std::ops::Range<usize>, Piece)>, cx: &App) -> AnyElement {
     if pieces.iter().all(|p| matches!(p.1, Piece::Text(_))) {
         return SelectableText::new("message", text.to_string()).in_paint_order().into_any_element();
     }
