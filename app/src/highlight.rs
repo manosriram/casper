@@ -6,6 +6,7 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::{Color, ScopeSelectors, StyleModifier, Theme, ThemeItem, ThemeSettings};
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
+use two_face::re_exports::syntect;
 
 /// Longer code stays plain. In bytes.
 const MAX: usize = 50_000;
