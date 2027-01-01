@@ -20,8 +20,8 @@ use std::path::PathBuf;
 
 actions!(
     casper,
-    [NewThread, ToggleSettings, ToggleSidebar, PreviewAddress, CloseWindow, Minimize, Zoom, Hide, HideOthers,
-        ShowAll, Quit]
+    [NewThread, ToggleSettings, ToggleSidebar, PreviewAddress, ZoomIn, ZoomOut, ActualSize, CloseWindow, Minimize,
+        Zoom, Hide, HideOthers, ShowAll, Quit]
 );
 
 fn data_dir() -> PathBuf {
@@ -50,6 +50,10 @@ fn shortcuts(state: &Entity<State>, cx: &mut App) {
         bind!("\\", ToggleSidebar),
         bind!("b", ToggleSidebar),
         bind!("l", PreviewAddress),
+        bind!("=", ZoomIn),
+        bind!("+", ZoomIn),
+        bind!("-", ZoomOut),
+        bind!("0", ActualSize),
     ]);
     let s = state.clone();
     cx.on_action(move |_: &NewThread, cx| s.update(cx, |s, cx| s.show(None, cx)));
@@ -62,6 +66,14 @@ fn shortcuts(state: &Entity<State>, cx: &mut App) {
     });
     let s = state.clone();
     cx.on_action(move |_: &ToggleSidebar, cx| s.update(cx, |s, cx| s.set(|p| p.sidebar = !p.sidebar, cx)));
+    let zoom = |by| {
+        let s = state.clone();
+        move |cx: &mut App| s.update(cx, |s, cx| s.set(|p| p.zoom(by), cx))
+    };
+    let (bigger, smaller, actual) = (zoom(1), zoom(-1), zoom(0));
+    cx.on_action(move |_: &ZoomIn, cx| bigger(cx));
+    cx.on_action(move |_: &ZoomOut, cx| smaller(cx));
+    cx.on_action(move |_: &ActualSize, cx| actual(cx));
 }
 
 /// What macOS expects of any app, which GPUI leaves to us.
@@ -117,6 +129,10 @@ fn menus(cx: &mut App) {
         Menu::new("View").items([
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::action("Live Preview", PreviewAddress),
+            MenuItem::separator(),
+            MenuItem::action("Zoom In", ZoomIn),
+            MenuItem::action("Zoom Out", ZoomOut),
+            MenuItem::action("Actual Size", ActualSize),
         ]),
         Menu::new("Window").items([MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)]),
     ]);

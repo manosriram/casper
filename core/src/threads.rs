@@ -122,6 +122,8 @@ struct Live {
     held: HashMap<String, oneshot::Sender<bool>>,
     /// What the user let the CLI call in this turn, so casper doesn't ask again. Each counts once.
     approved: Vec<(String, Value)>,
+    /// The effort level it was started with.
+    effort: Option<String>,
     _access: Option<Access>,
 }
 
@@ -152,6 +154,8 @@ pub struct Manager {
     previews: Previews,
     /// Whether Claude decides itself which tools are safe to run, as in its auto mode.
     auto: AtomicBool,
+    /// How hard Claude thinks, or `None` for its default.
+    effort: Mutex<Option<String>>,
 }
 
 /// What the ids of casper's own permission requests start with.
@@ -494,12 +498,29 @@ impl Manager {
             mcp: OnceCell::new(),
             previews: Previews::new(),
             auto: AtomicBool::new(false),
+            effort: Mutex::new(None),
         })
     }
 
-    /// Claude and Antigravity threads that start from now on run in auto mode, or ask for every tool.
+    /// Claude and Antigravity threads run in auto mode, or ask for every tool. Running ones switch at once, mid-turn too.
     pub fn set_auto(&self, on: bool) {
-        self.auto.store(on, Ordering::Relaxed);
+        if self.auto.swap(on, Ordering::Relaxed) == on {
+            return;
+        }
+        for l in self.lock().live.values_mut() {
+            l.tell(|a| a.set_auto(on));
+        }
+    }
+
+    /// Claude thinks at this effort from its next message on, or at its default with `None`.
+    pub fn set_effort(&self, effort: Option<String>) {
+        *self.effort.lock().unwrap_or_else(PoisonError::into_inner) = effort;
+    }
+
+    /// The effort level for a thread of `provider`. Only Claude has them.
+    fn effort(&self, provider: Provider) -> Option<String> {
+        let e = self.effort.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        e.filter(|_| provider == Provider::Claude)
     }
 
     fn resolve_machine(&self, machine_id: Option<i64>) -> Res<Machine> {
@@ -859,8 +880,12 @@ impl Manager {
         Ok(())
     }
 
-    /// Starts a turn, and the process if there's none.
+    /// Starts a turn, and the process if there's none. One at another effort starts again, resuming the session.
     fn tell(self: &Arc<Self>, s: &mut State, id: i64, path: &str, prompt: &str) -> Res<()> {
+        let effort = self.effort(s.thread(id)?.provider);
+        if s.live.get(&id).is_some_and(|l| !l.busy && l.effort != effort) {
+            s.kill(id);
+        }
         if !s.live.contains_key(&id) {
             self.start(s, id, path)?;
         }
@@ -1289,7 +1314,8 @@ impl Manager {
         let (url, access) = (server.map(McpServer::url), server.map(|m| m.grant(id)));
         let mcp = url.as_deref().zip(access.as_ref().map(|a| a.token.as_str()));
         let auto = self.auto.load(Ordering::Relaxed);
-        let (args, agent) = t.provider.agent(&t.folder, &t.model, t.session.as_deref(), mcp, auto);
+        let effort = self.effort(t.provider);
+        let (args, agent) = t.provider.agent(&t.folder, &t.model, t.session.as_deref(), mcp, auto, effort.as_deref());
         let (tx, rx) = mpsc::unbounded_channel::<Value>();
         s.generation += 1;
         let generation = s.generation;
@@ -1328,6 +1354,7 @@ impl Manager {
             asks: HashMap::new(),
             held: HashMap::new(),
             approved: vec![],
+            effort,
             _access: access,
         };
         live.tell(|a| a.begin());
@@ -1708,6 +1735,7 @@ mod tests {
                 asks: HashMap::new(),
                 held: HashMap::new(),
                 approved: vec![],
+                effort: None,
                 _access: None,
             };
             s.live.insert(id, live);

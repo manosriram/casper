@@ -38,6 +38,10 @@ pub trait Agent: Send {
     fn interrupt(&mut self) -> Vec<Value>;
     fn answer(&mut self, request: &str, allow: bool, input: &Value) -> Vec<Value>;
     fn receive(&mut self, message: &Value) -> (Vec<Event>, Vec<Value>);
+    /// Switches its auto mode while it runs, also during a turn. Only Claude and Antigravity have one.
+    fn set_auto(&mut self, _on: bool) -> Vec<Value> {
+        vec![]
+    }
 }
 
 /// Part of the error when the saved session is gone, so resuming can never work.
@@ -57,6 +61,9 @@ pub struct Model {
     pub name: String,
     /// A short name the CLI has for it, such as `opus`.
     pub alias: Option<String>,
+    /// The effort levels it can think at, least first. Only Claude's models have them.
+    #[serde(default)]
+    pub efforts: Vec<String>,
 }
 
 /// What's known about a CLI on this machine.
@@ -200,7 +207,7 @@ impl Provider {
     }
 
     /// The arguments that start a conversation, and the adapter that holds it. `mcp` is the address of casper's MCP server
-    /// and the thread's token for it. `auto` is Claude's auto mode.
+    /// and the thread's token for it. `auto` is Claude's auto mode, and `effort` its effort level.
     pub fn agent(
         self,
         folder: &str,
@@ -208,9 +215,10 @@ impl Provider {
         session: Option<&str>,
         mcp: Option<(&str, &str)>,
         auto: bool,
+        effort: Option<&str>,
     ) -> (Vec<String>, Box<dyn Agent>) {
         match self {
-            Self::Claude => (claude::args(model, session, mcp, auto), Box::new(claude::Claude)),
+            Self::Claude => (claude::args(model, effort, session, mcp, auto), Box::new(claude::Claude)),
             Self::OpenCode => (vec!["acp".into()], Box::new(Acp::new(self, folder, model, session, mcp, auto))),
             Self::Antigravity => {
                 let args = ["acp", "--app-data-dir", ANTIGRAVITY_DATA].map(String::from).into();
@@ -321,7 +329,7 @@ impl Provider {
                     .await?
                     .lines()
                     .filter_map(|l| l.split_once('\t'))
-                    .map(|(id, name)| Model { id: id.trim().into(), name: name.trim().into(), alias: None })
+                    .map(|(id, name)| Model { id: id.trim().into(), name: name.trim().into(), alias: None, efforts: vec![] })
                     .collect())
             }
         }
@@ -430,7 +438,7 @@ impl Provider {
                 .await?
                 .lines()
                 .filter_map(|l| l.split_once('\t'))
-                .map(|(id, name)| Model { id: id.trim().into(), name: name.trim().into(), alias: None })
+                .map(|(id, name)| Model { id: id.trim().into(), name: name.trim().into(), alias: None, efforts: vec![] })
                 .collect()),
         }
     }
@@ -525,5 +533,5 @@ pub fn text(v: &Value) -> String {
 /// OpenCode's models: one id per line, such as `opencode-go/glm-5.4`.
 fn opencode_models(out: &str) -> Vec<Model> {
     let ids = out.lines().map(str::trim).filter(|l| l.contains('/') && !l.contains(char::is_whitespace));
-    ids.map(|id| Model { id: id.into(), name: id.rsplit('/').next().unwrap_or(id).into(), alias: None }).collect()
+    ids.map(|id| Model { id: id.into(), name: id.rsplit('/').next().unwrap_or(id).into(), alias: None, efforts: vec![] }).collect()
 }

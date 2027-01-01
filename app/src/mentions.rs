@@ -262,6 +262,7 @@ pub mod tests {
             id: id.to_string(),
             name: name.to_string(),
             alias: alias.map(String::from),
+            efforts: vec![],
         });
         Info { id, name: id.name().into(), path: None, version: None, models: models.collect(), problem: None }
     }

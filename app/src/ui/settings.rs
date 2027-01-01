@@ -1,7 +1,7 @@
 //! The pages of Settings.
 use super::machine_form::MachineForm;
 use super::picker::{ModelPicker, Models, machine_picker};
-use super::{button, item, logo, machine_icon, off, online_dot, provider_icon, set_up};
+use super::{button, confirm_delete, item, logo, machine_icon, off, online_dot, provider_icon, set_up};
 use crate::mentions::{choices, name_of};
 use crate::prefs::{Density, Prefs, Theme};
 use crate::state::{Page, Setup, State, short};
@@ -30,8 +30,6 @@ pub struct Settings {
     /// The page that was drawn last.
     page: Option<Page>,
     problem: Option<SharedString>,
-    /// The machine whose Remove was clicked once.
-    confirming: Option<i64>,
     start: ModelPicker,
     /// The CLI whose path is being changed, and what's typed for it.
     program: Option<(Provider, Entity<InputState>, Subscription)>,
@@ -57,8 +55,6 @@ struct Integration {
     /// Whether its fields show.
     open: bool,
     pending: Option<Operation>,
-    /// Its remove button was clicked once.
-    removing: bool,
     said: Option<Result<SharedString, SharedString>>,
 }
 
@@ -98,12 +94,11 @@ impl Settings {
         })
         .detach();
         let integrations = vec![];
-        let (page, problem, confirming, program, signing_in) = (None, None, None, None, None);
+        let (page, problem, program, signing_in) = (None, None, None, None);
         let mut this = Self {
             state,
             page,
             problem,
-            confirming,
             start,
             program,
             integrations,
@@ -127,7 +122,7 @@ impl Settings {
             self.start.set(groups, &chosen, window, cx);
         }
         if page != self.page {
-            (self.page, self.problem, self.confirming, self.program) = (page, None, None, None);
+            (self.page, self.problem, self.program) = (page, None, None);
             if page == Some(Page::Integrations) {
                 self.load(window, cx);
             }
@@ -246,7 +241,7 @@ impl Settings {
             this.set(cx, |p| p.auto_mode = on);
         }));
         let about = "Claude and Antigravity run what's safe without asking, and ask before anything risky. OpenCode \
-            has no auto mode. For threads that start from now on.";
+            has no auto mode. Running threads switch at once.";
         let start = row("Default machine", Some("New threads start on this machine.".into()), cx);
         v_flex()
             .child(start.child(boxed(div()).child(machine)))
@@ -257,14 +252,15 @@ impl Settings {
 
     // ---- Machines ----
 
-    fn remove(&mut self, id: i64, cx: &mut Context<Self>) {
-        if self.confirming.take() == Some(id) {
-            let deleted = self.state.update(cx, |s, cx| s.delete_machine(id, cx));
-            self.attempt(deleted, cx);
-        } else {
-            self.confirming = Some(id);
-        }
-        cx.notify();
+    fn remove(&mut self, id: i64, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        let about = "Agents running there stop. Its threads stay in the list, but they can't go on.";
+        confirm_delete(format!("Remove {name}?"), about, window, cx, move |_, cx| {
+            let _ = this.update(cx, |this, cx| {
+                let deleted = this.state.update(cx, |s, cx| s.delete_machine(id, cx));
+                this.attempt(deleted, cx);
+            });
+        });
     }
 
     fn machine(&self, m: &MachineStatus, asking: bool, narrow: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -314,17 +310,15 @@ impl Settings {
         let failed: Vec<_> = failed
             .map(|e| div().pl(px(15.)).text_size(px(12.)).text_color(muted).child(e))
             .collect();
-        let sure = self.confirming == Some(id);
         let machine = m.machine.clone();
         let edit = button("edit").ghost().small().label("Edit");
         let edit = edit.accessibility_label(format!("Edit {}", machine.name));
         let state = self.state.clone();
         let remove = (!machine.is_local).then(|| {
-            let remove = button("remove").small().label(if sure { "Confirm" } else { "Remove" });
-            let label = format!("{} {}", if sure { "Confirm removing" } else { "Remove" }, machine.name);
-            let remove = remove.accessibility_label(label);
-            let remove = if sure { remove.danger() } else { remove.ghost().text_color(cx.theme().danger) };
-            remove.on_click(cx.listener(move |this, _, _, cx| this.remove(id, cx)))
+            let remove = button("remove").small().label("Remove").ghost().text_color(cx.theme().danger);
+            let remove = remove.accessibility_label(format!("Remove {}", machine.name));
+            let name = machine.name.clone();
+            remove.on_click(cx.listener(move |this, _, window, cx| this.remove(id, &name, window, cx)))
         });
         let actions = h_flex().w(px(136.)).flex_shrink_0().justify_end().gap_1();
         let edit = edit.on_click(move |_, window, cx| MachineForm::open(state.clone(), Some(&machine), window, cx));
@@ -334,12 +328,6 @@ impl Settings {
             .min_h(px(64.))
             .border_t_1()
             .border_color(cx.theme().border)
-            .on_hover(cx.listener(move |this, over, _, cx| {
-                if !over && this.confirming == Some(id) {
-                    this.confirming = None;
-                    cx.notify();
-                }
-            }))
             .map(|d| {
                 let about = v_flex().flex_1().min_w_0().child(name).child(stats).children(failed);
                 let [below, beside] = if narrow { [Some(clis), None] } else { [None, Some(clis)] };
@@ -518,7 +506,6 @@ impl Settings {
             return;
         }
         let typed = |input: &Entity<InputState>, cx: &App| input.read(cx).value().trim().to_string();
-        i.removing = false;
         let (kind, id, secret) = (i.info.kind, i.info.id.clone(), Some(typed(&i.secret, cx)).filter(|s| !s.is_empty()));
         let info = IntegrationInfo { enabled: on, url: typed(&i.url, cx), user: typed(&i.user, cx), ..i.info.clone() };
         if on && let Some(missing) = kind.missing(&info.url, &info.user, i.info.has_secret || secret.is_some()) {
@@ -585,18 +572,26 @@ impl Settings {
         cx.notify();
     }
 
-    /// Removes one of several on the second click, as its password goes too.
+    /// Removes one of several once the user confirms, as its password goes too.
     fn disconnect(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let i = &mut self.integrations[n];
+        let i = &self.integrations[n];
         if i.pending.is_some() {
             return;
         }
-        if !std::mem::replace(&mut i.removing, true) {
-            return cx.notify();
-        }
+        let (id, kind) = (i.info.id.clone(), i.info.kind.name);
+        let who = Some(&i.info.user).filter(|u| !u.is_empty()).map_or(String::new(), |u| format!(" for {u}"));
+        let this = cx.weak_entity();
+        let about = "Its password goes too, and agents can no longer use it.";
+        confirm_delete(format!("Remove this {kind} connection{who}?"), about, window, cx, move |window, cx| {
+            let _ = this.update(cx, |this, cx| this.remove_integration(id.clone(), window, cx));
+        });
+    }
+
+    fn remove_integration(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.integrations.iter_mut().find(|i| i.info.id == id) else { return };
         i.pending = Some(Operation::Remove);
         cx.notify();
-        let (id, removed) = (i.info.id.clone(), self.state.read(cx).delete_integration(i.info.id.clone()));
+        let removed = self.state.read(cx).delete_integration(id.clone());
         cx.spawn_in(window, async move |this, cx| {
             let removed = removed.await;
             this.update(cx, |this, cx| {
@@ -605,7 +600,6 @@ impl Settings {
                     Err(e) => {
                         if let Some(i) = this.integrations.iter_mut().find(|i| i.info.id == id) {
                             i.pending = None;
-                            i.removing = false;
                         }
                         this.problem = Some(e.into());
                     }
@@ -691,8 +685,7 @@ impl Settings {
         let of_kind = self.integrations.iter().filter(|i| i.info.kind.id == kind.id).count();
         let remove = (of_kind > 1).then(|| {
             let remove = button("remove").ghost().small();
-            let remove = remove.label(if i.removing { "Click again to remove" } else { "Remove" });
-            let remove = off(remove.when(i.removing, |b| b.text_color(cx.theme().danger)), busy);
+            let remove = off(remove.label("Remove").text_color(cx.theme().danger), busy);
             let remove = remove.loading(i.pending == Some(Operation::Remove));
             remove.on_click(cx.listener(move |this, _, window, cx| this.disconnect(n, window, cx)))
         });
@@ -748,7 +741,7 @@ impl Integration {
         let url = field(kind.address.unwrap_or_default(), &info.url, false);
         let user = field(kind.user.as_ref().map_or("", |u| u.hint), &info.user, false);
         let secret = field(hint, "", true);
-        Self { info, url, user, secret, open: false, pending: None, removing: false, said: None }
+        Self { info, url, user, secret, open: false, pending: None, said: None }
     }
 }
 

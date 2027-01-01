@@ -122,6 +122,7 @@ impl State {
         let file = db.with_extension("json");
         let mut prefs = Prefs::load(&file);
         core.set_auto(prefs.auto_mode);
+        core.set_effort(prefs.effort.clone());
         let threads = core.threads()?;
         prefs.programs.iter().for_each(|(cli, file)| cli.choose(Some(file.clone())));
         if prefs.machines.is_empty() {
@@ -437,6 +438,7 @@ impl State {
     pub fn set(&mut self, change: impl FnOnce(&mut Prefs), cx: &mut Context<Self>) {
         change(&mut self.prefs);
         self.core.set_auto(self.prefs.auto_mode);
+        self.core.set_effort(self.prefs.effort.clone());
         report(self.prefs.save(&self.file).map_err(|e| format!("couldn't save the preferences: {e}")));
         cx.notify();
     }

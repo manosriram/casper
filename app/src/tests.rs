@@ -209,6 +209,20 @@ fn threads_move_between_groups_and_quit_ends_every_agent(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn the_keyboard_zooms_while_typing(cx: &mut TestAppContext) {
+    let mut c = launch(folder(), cx);
+    let size = |c: &Casper| c.state.read_with(c.cx, |s, _| s.prefs.size);
+    c.command("=");
+    c.command("=");
+    assert_eq!(size(&c), 18);
+    c.command("-");
+    assert_eq!(size(&c), 16);
+    c.command("0");
+    assert_eq!(size(&c), 14);
+    assert_eq!(c.draft(), "", "the keys don't go into the message");
+}
+
+#[gpui_kit::test]
 fn clicks_open_rename_and_delete(cx: &mut TestAppContext) {
     let mut c = launch(folder(), cx);
     let (first, second) = (c.create("one"), c.create("two"));
@@ -239,11 +253,11 @@ fn clicks_open_rename_and_delete(cx: &mut TestAppContext) {
 
     c.with(|w, cx| w.hover(row(first), cx));
     c.click("delete");
-    c.with(|w, cx| w.hover(row(second), cx)); // changed my mind
+    c.click("cancel"); // changed my mind
+    assert_eq!(c.order().len(), 2, "the click only asks");
     c.with(|w, cx| w.hover(row(first), cx));
     c.click("delete");
-    assert_eq!(c.order().len(), 2, "one click only asks");
-    c.click("delete");
+    c.click("ok");
     c.until("deleted", |s| s.threads.len() == 1);
     assert_eq!((c.order(), current(&c)), (vec![second], None));
 }
@@ -725,8 +739,10 @@ fn a_machine_is_added_and_gets_a_thread(cx: &mut TestAppContext) {
         s.show_settings(Some(Page::Machines), cx);
     });
     c.click("remove");
+    c.click("cancel");
     assert!(c.state.read_with(c.cx, |s, _| find(s, "homelab")).is_some());
     c.click("remove");
+    c.click("ok");
     c.until("removed", |s| find(s, "homelab").is_none() && s.prefs.default_machine.is_none());
 }
 
@@ -804,12 +820,14 @@ fn settings_change_what_new_threads_start_with(cx: &mut TestAppContext) {
     c.click("fields-brave");
     c.click("fields-swiggy");
     assert!(c.sees("sign-in") && !c.sees("save"));
-    // One of several emails goes on the second click, and the last one stays.
+    // One of several emails goes once that's confirmed, and the last one stays.
     c.click("fields-swiggy");
     c.click("fields-email:99");
     c.click("remove");
+    c.click("cancel");
     assert!(c.sees("fields-email:99") && store.integrations().unwrap().iter().any(|i| i.id == "email:99"));
     c.click("remove");
+    c.click("ok");
     c.vanishes("fields-email:99");
     c.click("fields-email:98");
     assert!(c.sees("save") && !c.sees("remove") && !c.sees("add-another"));

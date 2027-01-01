@@ -16,6 +16,12 @@ impl Agent for Claude {
             "message": { "role": "user", "content": [{ "type": "text", "text": text }] } })]
     }
 
+    fn set_auto(&mut self, on: bool) -> Vec<Value> {
+        let mode = if on { "auto" } else { "default" };
+        vec![json!({ "type": "control_request", "request_id": "mode",
+            "request": { "subtype": "set_permission_mode", "mode": mode } })]
+    }
+
     fn interrupt(&mut self) -> Vec<Value> {
         vec![json!({ "type": "control_request", "request_id": "stop", "request": { "subtype": "interrupt" } })]
     }
@@ -40,8 +46,9 @@ impl Agent for Claude {
     }
 }
 
-/// With `auto`, Claude runs what its classifier deems safe and asks casper only for the rest.
-pub fn args(model: &str, session: Option<&str>, mcp: Option<(&str, &str)>, auto: bool) -> Vec<String> {
+/// With `auto`, Claude runs what its classifier deems safe and asks casper only for the rest. Without `effort`, it thinks
+/// at its default effort. A model without the level falls back to one it has.
+pub fn args(model: &str, effort: Option<&str>, session: Option<&str>, mcp: Option<(&str, &str)>, auto: bool) -> Vec<String> {
     let mut a: Vec<String> = [
         "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
         "--include-partial-messages", "--permission-prompt-tool", "stdio",
@@ -52,6 +59,9 @@ pub fn args(model: &str, session: Option<&str>, mcp: Option<(&str, &str)>, auto:
     .into();
     if auto {
         a.extend(["--permission-mode".into(), "auto".into()]);
+    }
+    if let Some(e) = effort {
+        a.extend(["--effort".into(), e.into()]);
     }
     if let Some(s) = session {
         a.extend(["--resume".into(), s.into()]);
@@ -91,12 +101,13 @@ pub fn models(m: &Value) -> Option<Vec<Model>> {
         let value = text(&m["value"]);
         let id = m["resolvedModel"].as_str().unwrap_or(&value).to_string();
         let alias = (value != id && value != "default").then(|| value.clone());
+        let efforts = m["supportedEffortLevels"].as_array().into_iter().flatten().map(text).collect();
         if let Some(known) = found.iter_mut().find(|k| k.id == id) {
             known.alias = known.alias.take().or(alias);
         } else if value != "default" {
-            found.push(Model { id, name: text(&m["displayName"]), alias });
+            found.push(Model { id, name: text(&m["displayName"]), alias, efforts });
         } else if let Some((name, _)) = m["description"].as_str().and_then(|d| d.split_once(" · ")) {
-            found.push(Model { id, name: name.into(), alias }); // its display name is only "Default"
+            found.push(Model { id, name: name.into(), alias, efforts }); // its display name is only "Default"
         }
     }
     Some(found)
@@ -193,8 +204,20 @@ mod tests {
 
     #[test]
     fn auto_mode_is_asked_for() {
-        let mode = |auto| super::args("opus", None, None, auto).windows(2).any(|w| w == ["--permission-mode", "auto"]);
+        let mode = |auto| super::args("opus", None, None, None, auto).windows(2).any(|w| w == ["--permission-mode", "auto"]);
         assert!(mode(true) && !mode(false));
+    }
+
+    #[test]
+    fn effort_is_asked_for_and_listed() {
+        let has = |e| super::args("opus", e, None, None, false).windows(2).any(|w| w == ["--effort", "high"]);
+        assert!(has(Some("high")) && !has(None));
+        let m = json!({ "response": { "response": { "models": [
+            { "value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus 5.6", "supportedEffortLevels": ["low", "high"] },
+            { "value": "claude-haiku-4-5", "displayName": "Haiku 4.5" },
+        ] } } });
+        let efforts: Vec<_> = super::models(&m).unwrap().into_iter().map(|m| m.efforts).collect();
+        assert_eq!(efforts, [vec!["low".to_string(), "high".into()], vec![]]);
     }
 
     fn listed(models: Value) -> Vec<(String, String, Option<String>)> {

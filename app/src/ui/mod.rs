@@ -21,7 +21,7 @@ use crate::theme::{self, Palette};
 use casper_core::agent::Provider;
 use casper_core::threads::Status;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 use gpui_kit::component::spinner::Spinner;
@@ -319,6 +319,31 @@ fn title_bar(bg: Hsla) -> TitleBar {
 /// A button that shows a hand, which the kit leaves out.
 fn button(id: impl Into<ElementId>) -> Button {
     Button::new(id).cursor_pointer()
+}
+
+/// Asks in a dialog before `then` deletes something. Cancel has the focus, so Enter doesn't delete.
+fn confirm_delete(
+    title: impl Into<SharedString>,
+    about: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+    then: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let (title, about) = (title.into(), about.into());
+    let then = std::rc::Rc::new(then);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let then = then.clone();
+        alert
+            .confirm()
+            .title(title.clone())
+            .description(about.clone())
+            .ok_text("Delete")
+            .ok_variant(ButtonVariant::Danger)
+            .on_ok(move |_, window, cx| {
+                then(window, cx);
+                true
+            })
+    });
 }
 
 /// `b`, which can't be pressed if `off`.

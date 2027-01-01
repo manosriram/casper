@@ -10,6 +10,7 @@ use casper_core::agent::Provider;
 use casper_core::threads::{Status, Summary};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::input::{
     Backspace, Enter, Escape, IndentInline, InlineToken, InputContent, InputEvent, InputToken, MoveDown, MoveUp,
     Textarea, TextareaState,
@@ -66,6 +67,36 @@ pub struct Composer {
 
 /// What the message goes to if it names nobody: the open thread's model, or the one a new thread starts with.
 /// That's the chosen one, else the one from Settings, the last one used, or the first there is.
+/// The effort levels a model can think at, least first. Other CLIs' models have none.
+fn efforts(s: &State, provider: Provider, model: &str, here: i64) -> Vec<String> {
+    let cli = providers(&s.prefs, Some(here)).iter().find(|p| p.id == provider);
+    let m = cli.and_then(|c| c.models.iter().find(|m| m.id == model || m.alias.as_deref() == Some(model)));
+    m.map_or(vec![], |m| m.efforts.clone())
+}
+
+/// A button with a menu of the effort levels. The one chosen is for every Claude thread's next message.
+fn effort_picker(state: &Entity<State>, chosen: Option<String>, levels: Vec<String>) -> impl IntoElement {
+    let name = SharedString::from(chosen.as_ref().map_or("Default effort".into(), |e| format!("{e} effort")));
+    let state = state.downgrade();
+    button("effort-picker")
+        .ghost()
+        .small()
+        .child(name.clone())
+        .dropdown_caret(true)
+        .accessibility_label(format!("Effort: {name}"))
+        .dropdown_menu(move |menu, _, _| {
+            let rows = std::iter::once(None).chain(levels.iter().cloned().map(Some)).map(|level| {
+                let label = level.clone().unwrap_or("Default".into());
+                let (state, checked) = (state.clone(), level == chosen);
+                PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+                    let level = level.clone();
+                    let _ = state.update(cx, |s, cx| s.set(|p| p.effort = level, cx));
+                })
+            });
+            rows.fold(menu.min_w(px(140.)), |menu, row| menu.item(row))
+        })
+}
+
 fn own(s: &State) -> Option<(Provider, String, i64)> {
     if s.current.is_some() {
         return s.thread().map(|t| (t.thread.provider, t.thread.model.clone(), t.thread.machine_id));
@@ -579,6 +610,8 @@ impl Render for Composer {
         let focused = self.input.focus_handle(cx).is_focused(window);
         let to = SharedString::from(route.describe());
         let new = self.thread.is_none();
+        let levels = own(s).map_or(vec![], |(provider, model, here)| efforts(s, provider, &model, here));
+        let effort = (!levels.is_empty()).then(|| effort_picker(&self.state, s.prefs.effort.clone(), levels));
         let model = match own(s) {
             Some((provider, model, _)) => {
                 format!("{} · {}", provider.name(), name_of(&s.prefs, provider, &model))
@@ -641,7 +674,7 @@ impl Render for Composer {
             machine_picker(s, s.here(), pick)
         });
         let model = div().min_w_0().max_w(relative(if new { 0.34 } else { 0.60 })).child(picker);
-        let bar = h_flex().gap_1().px_2().pt_1().pb_2().child(model);
+        let bar = h_flex().gap_1().px_2().pt_1().pb_2().child(model).children(effort);
         let bar = bar.children(machine).children(folder).child(status);
         let list = self.typed.as_ref().map(|t| self.suggestions(t, cx));
         let (above, below) = if new { (None, list) } else { (list, None) };

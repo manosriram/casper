@@ -1,6 +1,6 @@
 //! The thread list, grouped by status with linked threads under the one they came from, or the pages of Settings.
 use super::transcript::pilled;
-use super::{dot, icon_button, item, machine_card, provider_icon, title_bar};
+use super::{confirm_delete, dot, icon_button, item, machine_card, provider_icon, title_bar};
 use crate::mentions::pieces;
 use crate::prefs::{Density, Theme};
 use crate::state::{Page, State, base, short};
@@ -61,15 +61,13 @@ pub struct Sidebar {
     state: Entity<State>,
     /// The row under the pointer shows its buttons.
     hovered: Option<i64>,
-    /// The row whose delete button was clicked once.
-    confirming: Option<i64>,
     renaming: Option<(i64, Entity<InputState>, Subscription)>,
 }
 
 impl Sidebar {
     pub fn new(state: Entity<State>, cx: &mut Context<Self>) -> Self {
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
-        Self { state, hovered: None, confirming: None, renaming: None }
+        Self { state, hovered: None, renaming: None }
     }
 
     fn rename(&mut self, id: i64, title: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -93,13 +91,12 @@ impl Sidebar {
         cx.notify();
     }
 
-    fn delete(&mut self, id: i64, cx: &mut Context<Self>) {
-        if self.confirming.take() == Some(id) {
-            self.state.update(cx, |s, cx| s.delete(id, cx));
-        } else {
-            self.confirming = Some(id);
-        }
-        cx.notify();
+    fn delete(&mut self, id: i64, title: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        let about = "Its conversation goes from casper for good. This can't be undone.";
+        confirm_delete(format!("Delete “{title}”?"), about, window, cx, move |_, cx| {
+            state.update(cx, |s, cx| s.delete(id, cx));
+        });
     }
 
     /// What the row says about where the thread runs: its folder. Its machine is in the tooltip.
@@ -145,7 +142,7 @@ impl Sidebar {
                 if *over {
                     this.hovered = Some(id);
                 } else if this.hovered == Some(id) {
-                    (this.hovered, this.confirming) = (None, None);
+                    this.hovered = None;
                 }
                 cx.notify();
             }))
@@ -187,7 +184,7 @@ impl Sidebar {
                 }))
         });
         let end = if self.hovered == Some(id) {
-            let sure = self.confirming == Some(id);
+            let named = title.clone();
             let pencil = Icon::default().data(include_bytes!("../../assets/pencil.svg"));
             let trash = Icon::default().data(include_bytes!("../../assets/trash.svg"));
             let rename = icon_button("rename", pencil, "Rename thread", cx).xsmall().tooltip("Rename").on_click(
@@ -197,17 +194,17 @@ impl Sidebar {
                 }),
             );
             let red = ButtonCustomVariant::new(cx)
-                .foreground(if sure { cx.theme().danger } else { faint })
+                .foreground(faint)
                 .hover_foreground(cx.theme().danger)
                 .hover(Palette::of(cx).del)
                 .active(Palette::of(cx).del);
-            let delete = icon_button("delete", trash, if sure { "Confirm delete" } else { "Delete thread" }, cx)
+            let delete = icon_button("delete", trash, "Delete thread", cx)
                 .xsmall()
-                .tooltip(if sure { "Click again to delete" } else { "Delete" })
+                .tooltip("Delete")
                 .custom(red)
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.delete(id, cx);
+                    this.delete(id, &named, window, cx);
                 }));
             h_flex().flex_shrink_0().gap_0p5().child(rename).child(delete)
         } else {

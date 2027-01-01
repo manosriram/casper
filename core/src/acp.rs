@@ -14,6 +14,8 @@ enum Call {
     Load,
     Model,
     Mode,
+    /// Auto mode switched on or off while it runs.
+    Switch,
     Prompt,
 }
 
@@ -161,6 +163,8 @@ impl Acp {
                 });
                 (vec![Event::TurnEnded { error }], vec![])
             }
+            // It carries on in the mode it had.
+            (Call::Switch, _) => (vec![], vec![]),
             (_, Some(e)) => broken(e),
         }
     }
@@ -243,6 +247,19 @@ impl Acp {
 }
 
 impl Agent for Acp {
+    fn set_auto(&mut self, on: bool) -> Vec<Value> {
+        if self.provider != Provider::Antigravity || self.auto == on {
+            return vec![];
+        }
+        self.auto = on;
+        // Until then, starting sets the mode.
+        if !self.ready {
+            return vec![];
+        }
+        let p = json!({ "sessionId": self.session, "modeId": if on { "auto" } else { "default" } });
+        self.call(Call::Switch, "session/set_mode", p)
+    }
+
     fn begin(&mut self) -> Vec<Value> {
         let params = json!({
             "protocolVersion": 1,
@@ -376,4 +393,24 @@ fn patch(u: &Value) -> Value {
         })
         .collect();
     if all.is_empty() { Value::Null } else { all.into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_mode_switches_while_it_runs() {
+        let mut a = Acp::new(Provider::Antigravity, "/", "m", None, None, false);
+        assert!(a.set_auto(true).is_empty(), "starting sets it");
+        a.ready = true;
+        assert!(a.set_auto(true).is_empty(), "it's on already");
+        let sent = a.set_auto(false);
+        assert_eq!((sent[0]["method"].as_str(), sent[0]["params"]["modeId"].as_str()), (Some("session/set_mode"), Some("default")));
+        let failed = json!({ "id": a.last_call, "error": { "message": "Method not found" } });
+        assert!(a.answered(Call::Switch, &failed).0.is_empty(), "a failed switch doesn't end the thread");
+        let mut o = Acp::new(Provider::OpenCode, "/", "m", None, None, false);
+        o.ready = true;
+        assert!(o.set_auto(true).is_empty(), "OpenCode has no auto mode");
+    }
 }
