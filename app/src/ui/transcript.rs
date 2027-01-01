@@ -1,5 +1,5 @@
 //! The open thread's messages. Only the ones in sight are drawn.
-use super::{button, dot, set_up};
+use super::{dot, set_up};
 use crate::mentions::{Piece, pieces};
 use crate::state::{Change, Setup, State};
 use crate::theme::Palette;
@@ -7,10 +7,9 @@ use casper_core::store::Item;
 use casper_core::threads::Status;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
-use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewState};
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -246,14 +245,30 @@ impl Transcript {
             return div().into_any_element();
         };
         let id = parent.thread.id;
-        let label = format!("Handed over from {}, with its conversation", parent.thread.title);
-        let back = button("origin").ghost().small().icon(IconName::ArrowLeft).label(label).max_w_full();
-        let back = back.text_color(cx.theme().muted_foreground);
+        let title = SharedString::from(&parent.thread.title);
+        let ring = BoxShadow::new(px(0.), px(0.), cx.theme().ring).spread_radius(px(2.));
         let open = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
             this.state.update(cx, |s, cx| s.show(Some(id), cx));
         });
-        let back = back.on_click(open);
-        h_flex().pt_2().child(back).into_any_element()
+        // Its text starts where the messages' does.
+        let back = h_flex()
+            .id("origin")
+            .role(Role::Button)
+            .aria_label(format!("Back to {title}, which handed this thread over"))
+            .tab_index(0)
+            .focus_visible(|s| s.shadow(vec![ring]))
+            .max_w_full()
+            .gap_1p5()
+            .rounded(cx.theme().radius)
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(Palette::of(cx).faint)
+            .hover(|s| s.text_color(cx.theme().foreground))
+            .child(Icon::new(IconName::ArrowLeft).size(px(12.)).flex_shrink_0())
+            .child(div().flex_shrink_0().child("From"))
+            .child(div().min_w_0().truncate().text_color(cx.theme().muted_foreground).child(title))
+            .on_click(open);
+        h_flex().pt_3().pb_1().child(back).into_any_element()
     }
 
     /// What's going on, or went wrong.

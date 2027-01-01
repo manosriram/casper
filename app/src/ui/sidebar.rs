@@ -1,5 +1,5 @@
 //! The thread list, grouped by status with linked threads under the one they came from, or the pages of Settings.
-use super::{dot, icon_button, item, provider_icon, title_bar};
+use super::{dot, icon_button, item, machine_card, provider_icon, title_bar};
 use crate::prefs::Density;
 use crate::state::{Page, State, base, short};
 use crate::theme::Palette;
@@ -100,20 +100,26 @@ impl Sidebar {
         cx.notify();
     }
 
-    /// What the row says about where the thread runs.
-    fn place(&self, t: &Summary, cx: &App) -> String {
+    /// Where the thread runs: its machine's card when there are several, or else its folder. The text tells them apart.
+    fn place(&self, t: &Summary, cx: &App) -> (String, Option<AnyElement>) {
         let s = self.state.read(cx);
         match s.machine(t.thread.machine_id) {
-            Some(m) if s.prefs.machines.len() > 1 => format!("@{}", m.machine.name),
-            _ => base(&t.thread.folder).to_string(),
+            Some(m) if s.prefs.machines.len() > 1 => {
+                let card = machine_card(("place", t.thread.id as u64), &m.machine.name, &m.machine.icon, None, cx);
+                (format!("machine {}", m.machine.id), Some(card.into_any_element()))
+            }
+            _ => (base(&t.thread.folder).to_string(), None),
         }
     }
 
     /// The row of a thread and, unless they're hidden, those of its linked threads. `above` is its parent's place.
     fn family(&self, f: &Family, above: Option<&str>, cx: &Context<Self>) -> Div {
-        let place = self.place(f.top, cx);
+        let (place, card) = self.place(f.top, cx);
         let open = self.state.read(cx).prefs.expanded.contains(&f.top.thread.id);
-        let shown = if above == Some(&place) { String::new() } else { place.clone() };
+        let shown = (above != Some(&place)).then(|| match card {
+            Some(card) => card,
+            None => div().truncate().child(place.clone()).into_any_element(),
+        });
         let rows = v_flex().flex_shrink_0().child(self.row(f, open, shown, cx));
         if !open || f.linked.is_empty() {
             return rows;
@@ -123,7 +129,7 @@ impl Sidebar {
         rows.child(linked.children(f.linked.iter().map(|l| self.family(l, Some(&place), cx))))
     }
 
-    fn row(&self, f: &Family, open: bool, place: String, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn row(&self, f: &Family, open: bool, place: Option<AnyElement>, cx: &Context<Self>) -> impl IntoElement + use<> {
         let s = self.state.read(cx);
         let t = f.top;
         // What needs attention shows on the parent when the thread itself is hidden.
@@ -137,7 +143,7 @@ impl Sidebar {
             Status::Working => format!("{title}, working"),
             Status::Idle => title.to_string(),
         };
-        let on = s.machine(t.thread.machine_id).map(|m| format!("@{} ", m.machine.name)).unwrap_or_default();
+        let on = s.machine(t.thread.machine_id).map(|m| format!("{} · ", m.machine.name)).unwrap_or_default();
         let tip = SharedString::from(format!("{title}\n{on}{}", short(&t.thread.folder)));
         let renaming = self.renaming.as_ref().filter(|r| r.0 == id).map(|r| &r.1);
         let row = item(("thread", id as u64), label, current, cx)
@@ -163,11 +169,11 @@ impl Sidebar {
         let name = div().min_w_0().truncate().child(title.clone());
         // Beside the toggle, the buttons that come with the pointer leave no room for it.
         let crowded = compact && !f.linked.is_empty() && self.hovered == Some(id);
-        let place = (!place.is_empty() && !crowded).then_some(place);
-        let place = place.map(|place| div().text_size(px(11.)).truncate().text_color(faint).child(place));
+        let place = place.filter(|_| !crowded);
+        let place = place.map(|place| h_flex().min_w_0().text_size(px(11.)).text_color(faint).child(place));
         let text = if compact {
             // The name comes first. A place that doesn't fit beside it goes to a second line, which is cut off.
-            let place = place.map(|p| p.h_full().flex_grow(1.).flex_shrink_0().text_right());
+            let place = place.map(|p| p.h_full().flex_grow(1.).flex_shrink_0().justify_end());
             h_flex().h(px(20.)).line_height(px(20.)).flex_wrap().overflow_hidden().gap_x_1p5().child(name.max_w_full()).children(place)
         } else {
             v_flex().line_height(relative(1.35)).child(name).children(place)

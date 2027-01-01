@@ -16,6 +16,7 @@ use casper_core::agent::Provider;
 use casper_core::threads::Status;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, TitleBar, WindowExt, h_flex, v_flex};
@@ -218,45 +219,31 @@ impl Render for Shell {
             let h1 = div().id("title").role(Role::Heading).aria_level(1).aria_label(title.clone());
             h1.min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight(550.)).child(title)
         });
-        let machine = thread.and_then(|t| s.machine(t.thread.machine_id)).map(|m| {
-            let online = m.online && !s.thread().is_some_and(|t| t.away);
+        let about = h_flex().flex_1().min_w_0().gap_2().children(show).children(title);
+        // Where the thread runs: the machine's card, whether it's online, and its folder when the pointer is on it.
+        let place = thread.and_then(|t| s.machine(t.thread.machine_id).map(|m| (t, m))).map(|(t, m)| {
+            let online = m.online && !t.away;
             let state = state.clone();
-            let name = SharedString::from(format!("@{}", m.machine.name));
-            let on = online_dot(online, cx);
-            button("machine")
-                .flex_shrink_0()
-                .custom(ButtonCustomVariant::new(cx).color(cx.theme().accent).foreground(cx.theme().muted_foreground))
-                .xsmall()
-                .rounded(px(99.))
-                .px_2()
-                .accessibility_label(format!("{name}, {}", if online { "online" } else { "offline" }))
-                .tooltip("Open machine settings")
-                .child(h_flex().gap_1p5().text_size(px(12.)).child(on).child(name))
-                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.show_settings(Some(Page::Machines), cx)))
+            let folder = SharedString::from(short(&t.thread.folder));
+            let said = format!("{}, {}, {folder}", m.machine.name, if online { "online" } else { "offline" });
+            let card = machine_card("machine", &m.machine.name, &m.machine.icon, Some(online), cx)
+                .role(Role::Button)
+                .aria_label(said)
+                .tab_index(0)
+                .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(folder.clone()).build(window, cx))
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.show_settings(Some(Page::Machines), cx)));
+            card.text_size(px(12.))
         });
-        let folder = thread.map(|t| {
-            // It gives way before the title does.
-            let folder = div().min_w_0().flex_shrink(50.).truncate().px_2().text_size(px(12.));
-            let folder = folder.text_color(cx.theme().muted_foreground);
-            folder.child(short(&t.thread.folder))
-        });
-        let about = h_flex().min_w_0().gap_2().children(show).children(title).children(machine).children(folder);
-        let toggle = thread.map(|_| {
+        // Live Preview is in the View menu and on ⌘L. The bar offers it only for a dev server the thread mentioned.
+        let toggle = thread.filter(|_| !beside && preview.read(cx).found()).map(|_| {
             let preview = preview.clone();
-            let look = if beside { cx.theme().foreground } else { cx.theme().muted_foreground };
-            button("toggle-preview")
-                .ghost()
-                .small()
-                .flex_shrink_0()
-                .mr_2()
-                .icon(IconName::Globe)
-                .label("Live Preview")
-                .text_color(look)
-                .when(beside, |b| b.bg(Palette::of(cx).active))
-                .toggled(beside)
+            icon_button("toggle-preview", IconName::Globe, "Live Preview", cx)
+                .tooltip("Live Preview (⌘L)")
                 .on_click(move |_, window, cx| preview.update(cx, |p, cx| p.toggle(window, cx)))
         });
-        let bar = bar.child(about).children(toggle);
+        let end = h_flex().flex_shrink_0().ml_4().mr_3().gap_2().children(toggle).children(place);
+        let bar = bar.child(about).child(end);
         let chat = thread.map(|_| {
             let composer = div().px_6().pt_2().pb_4().flex().justify_center().child(composer.clone());
             v_flex().flex_1().min_h_0().child(div().flex_1().min_h_0().child(transcript.clone())).child(composer)
@@ -387,6 +374,28 @@ fn item<I: Into<ElementId>, L: Into<SharedString>>(
         .text_color(cx.theme().muted_foreground)
         .hover(|s| s.bg(hovered).text_color(cx.theme().foreground))
         .when(current, |d| d.bg(Palette::of(cx).active).text_color(cx.theme().foreground))
+}
+
+/// A machine as messages show one they mention: its icon and name in a small card, drawn as the kit draws `InputToken`.
+/// With `online`, a dot inside says whether it is: green or red. `id` has to be unique where it's drawn.
+fn machine_card(id: impl Into<ElementId>, name: &str, icon: &str, online: Option<bool>, cx: &App) -> Stateful<Div> {
+    let dot = online.map(|on| {
+        let dot = div().size(px(6.)).flex_shrink_0().rounded_full();
+        dot.bg(if on { cx.theme().success } else { cx.theme().danger })
+    });
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .gap_1()
+        .px_1()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().muted)
+        .text_color(cx.theme().foreground)
+        .child(machine_icon(icon).size_3())
+        .child(name.to_string())
+        .children(dot)
 }
 
 fn machine_icon(icon: &str) -> Icon {

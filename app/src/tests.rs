@@ -727,9 +727,8 @@ fn settings_change_what_new_threads_start_with(cx: &mut TestAppContext) {
     c.click("16"); // it stays on
     c.click("Comfortable");
     c.click("General");
-    assert!(c.sees("machine-picker") && !c.sees("use-last"));
+    assert!(c.sees("machine-picker"));
     c.state.update(c.cx, |s, cx| s.set(|p| p.start = Some((Provider::OpenCode, "x/two".into())), cx));
-    assert!(c.sees("use-last"));
     c.command("n");
     c.write("on @one ");
     let handles = |c: &mut Casper| c.state.read_with(c.cx, |s, _| crate::mentions::choices(&s.prefs, None).len());

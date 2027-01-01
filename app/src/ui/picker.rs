@@ -135,7 +135,7 @@ pub fn machine_picker(
 ) -> impl IntoElement {
     let pick = Rc::new(pick);
     let now = chosen.and_then(|id| s.machine(id)).map(|m| &m.machine);
-    let name = SharedString::from(now.map_or("This machine".into(), |m| format!("@{}", m.name)));
+    let name = SharedString::from(now.map_or("This machine".into(), |m| m.name.clone()));
     let machines: Vec<_> = s.prefs.machines.iter().map(|m| (m.machine.clone(), m.online, m.active_agents)).collect();
     button("machine-picker")
         .ghost()
@@ -147,7 +147,7 @@ pub fn machine_picker(
         .dropdown_menu(move |menu, _, _| {
             let rows = machines.iter().cloned().map(|(m, online, active)| {
                 let note = SharedString::from(if online { format!("{active} active") } else { "Offline".into() });
-                let name = SharedString::from(format!("@{}", m.name));
+                let name = SharedString::from(m.name.clone());
                 let (pick, id) = (pick.clone(), m.id);
                 let label = format!("{name}, {note}");
                 let row = PopupMenuItem::element(move |_, cx| {

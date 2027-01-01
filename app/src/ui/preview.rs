@@ -154,6 +154,11 @@ impl Preview {
         }
     }
 
+    /// Whether the thread mentioned a dev server.
+    pub fn found(&self) -> bool {
+        self.found.is_some()
+    }
+
     /// Opens it if it's closed, and puts the keyboard in the address. It's also the way out of the page.
     pub fn edit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.open {

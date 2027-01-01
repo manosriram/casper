@@ -813,7 +813,7 @@ impl Manager {
         check_model(&to.model)?;
         let ask = text.trim();
         let title = ask.strip_prefix(&format!("@{} ", to.handle)).unwrap_or(ask);
-        let title: String = title.trim().lines().next().unwrap_or_default().chars().take(60).collect();
+        let title = title_of(title.trim().lines().next().unwrap_or_default());
         let id = self.lock().store.add_thread(&title, folder, to.provider, &to.model, parent, machine_id).map_err(err)?;
         if let Err(e) = self.say(id, text, prompt, then).await {
             let _ = self.lock().store.delete_thread(id);
@@ -1671,10 +1671,29 @@ pub fn complete_folder(prefix: &str) -> Vec<String> {
     found.into_iter().take(50).map(|(_, _, p)| p).collect()
 }
 
+/// A thread's title: the first line of what it was asked, cut at a word with `…` when it's long.
+fn title_of(line: &str) -> String {
+    const MOST: usize = 60;
+    if line.chars().count() <= MOST {
+        return line.into();
+    }
+    let cut: String = line.chars().take(MOST - 1).collect();
+    let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(words, _)| words).trim_end();
+    format!("{cut}…")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::claude::Claude;
+
+    #[test]
+    fn a_long_title_ends_at_a_word() {
+        assert_eq!(title_of("short"), "short");
+        let long = title_of("Create abcde.txt and write \"Hello from macmini\" to @macneo home dir");
+        assert_eq!(long, "Create abcde.txt and write \"Hello from macmini\" to @macneo…");
+        assert!(title_of(&"x".repeat(80)).chars().count() == 60);
+    }
 
     #[tokio::test]
     async fn casper_asks_for_what_the_cli_did_not() {

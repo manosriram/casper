@@ -210,11 +210,7 @@ impl Settings {
             ),
             None => ("New threads start with the last model you used.", "Last one used".into()),
         };
-        let last = s.prefs.start.is_some().then(|| {
-            let last = button("use-last").ghost().small().label("Use the last one");
-            last.on_click(cx.listener(|this, _, _, cx| this.set(cx, |p| p.start = None)))
-        });
-        let model = row("Default CLI and model", Some(about.into()), cx).children(last);
+        let model = row("Default CLI and model", Some(about.into()), cx);
         let preview = Switch::new("auto-preview").cursor_pointer().color(cx.theme().success);
         let preview = preview.checked(s.prefs.auto_preview);
         let preview = preview.accessibility_label("Open Live Preview when a dev server starts");

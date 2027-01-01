@@ -116,7 +116,7 @@ fn menus(cx: &mut App) {
         ]),
         Menu::new("View").items([
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
-            MenuItem::action("Live Preview Address", PreviewAddress),
+            MenuItem::action("Live Preview", PreviewAddress),
         ]),
         Menu::new("Window").items([MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)]),
     ]);
