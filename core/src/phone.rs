@@ -183,7 +183,7 @@ async fn machines(core: &Arc<Manager>) -> Result<Value, String> {
     let clis: Vec<Value> = clis
         .iter()
         .filter(|i| i.problem.is_none())
-        .map(|i| json!({ "id": i.id, "name": i.name, "models": i.models.iter().map(|m| json!({ "id": m.id, "name": m.name })).collect::<Vec<_>>() }))
+        .map(|i| json!({ "id": i.id, "name": i.name, "models": i.models.iter().map(|m| json!({ "id": m.id, "name": m.name, "alias": m.alias })).collect::<Vec<_>>() }))
         .collect();
     let machines: Vec<Value> =
         machines.iter().map(|m| json!({ "id": m.id, "name": m.name, "local": m.is_local, "icon": m.icon })).collect();

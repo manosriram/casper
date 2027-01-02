@@ -33,9 +33,14 @@ fun BridgeScreen(back: () -> Unit) {
     Column(Modifier.fillMaxSize().background(Tok.bg)) {
         Row(Modifier.heightIn(56.dp).padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Tap(I.back, "Back", onClick = back)
-            T("Device Bridge", Modifier.padding(start = 4.dp), 16.sp, weight = Medium)
+            T("Settings", Modifier.padding(start = 4.dp), 16.sp, weight = Medium)
         }
         Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp, 8.dp)) {
+            Heading("casper")
+            Line(I.node, Casper.host.orEmpty(), if (Casper.connected) "${Casper.threads.size} threads" else "Can't reach casper right now.") {
+                Button("Unpair") { Casper.unpair(); back() }
+            }
+            Heading("Device Bridge")
             Line(null, "Answer as @pixel-9", "Your other machines can read what you allow below. They cannot send or change anything.") {
                 Switch(
                     on, { on = it },
@@ -54,11 +59,6 @@ fun BridgeScreen(back: () -> Unit) {
                 }
                 Line(I.bell, "Notifications") { Granted() }
                 Line(I.run, "Background service", "Stays reachable when the app is closed") { Granted() }
-                Heading("Tailscale")
-                Line(I.node, "This phone", "pixel-9, 100.64.0.9") { State(Dot.On, "Reachable") }
-                Sample.machines.forEach { m ->
-                    Line(I.node, m.name) { if (m.online) State(Dot.On, m.latency) else State(Dot.Off, "Offline") }
-                }
             }
         }
     }
@@ -83,10 +83,4 @@ private fun Line(icon: ImageVector?, title: String, note: String? = null, end: @
 private fun Granted() = Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
     Ico(I.check, Tok.ok, 14.dp)
     T("Granted", size = 13.sp, color = Tok.fg2)
-}
-
-@Composable
-private fun State(dot: Dot, text: String) = Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-    StatusDot(dot)
-    T(text, size = 13.sp, color = Tok.fg2)
 }

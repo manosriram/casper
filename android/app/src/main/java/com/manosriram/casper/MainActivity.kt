@@ -19,12 +19,17 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        Casper.init(applicationContext)
         setContent {
             CasperTheme {
                 var settings by rememberSaveable { mutableStateOf(false) }
                 BackHandler(settings) { settings = false }
                 Box(Modifier.fillMaxSize().background(Tok.bg).safeDrawingPadding()) {
-                    if (settings) BridgeScreen { settings = false } else ChatScreen { settings = true }
+                    when {
+                        Casper.host == null -> PairScreen()
+                        settings -> BridgeScreen { settings = false }
+                        else -> ChatScreen { settings = true }
+                    }
                 }
             }
         }
