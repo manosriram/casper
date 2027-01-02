@@ -1,8 +1,7 @@
 //! Live Preview: a dev server's page next to the thread, from this machine or through SSH.
 use super::{button, icon_button, off};
 use crate::state::{Change, State};
-use casper_core::preview::PreviewTarget;
-use casper_core::store::Item;
+use casper_core::preview::{Address, LOCAL_HOSTS, PreviewTarget, said};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -11,9 +10,6 @@ use gpui_kit::{prelude::*, *};
 use gpui_webview::WebView;
 use std::cell::Cell;
 use std::rc::Rc;
-
-/// A port, and the path after it.
-type Address = (u16, String);
 
 pub struct Preview {
     state: Entity<State>,
@@ -32,39 +28,6 @@ pub struct Preview {
     /// Replacing these drops what the last one would have done.
     connecting: Option<Task<()>>,
     scanning: Option<Task<()>>,
-}
-
-const LOCAL_HOSTS: [&str; 5] = ["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "[::]"];
-
-/// The first dev server's address in `text`.
-fn dev_url(text: &str) -> Option<Address> {
-    text.match_indices("://").find_map(|(at, _)| {
-        let prefix = &text.as_bytes()[..at];
-        if !prefix.last_chunk::<4>().is_some_and(|s| s.eq_ignore_ascii_case(b"http"))
-            && !prefix.last_chunk::<5>().is_some_and(|s| s.eq_ignore_ascii_case(b"https"))
-        {
-            return None;
-        }
-        let rest = &text[at + 3..];
-        let host = LOCAL_HOSTS.iter().find(|h| rest.get(..h.len()).is_some_and(|r| r.eq_ignore_ascii_case(h)))?;
-        let rest = rest[host.len()..].strip_prefix(':')?;
-        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-        let port = rest[..digits].parse().ok().filter(|p| *p >= 1000)?;
-        let path = Some(&rest[digits..]).filter(|p| p.starts_with('/')).unwrap_or_default();
-        let ends = |c: char| c.is_whitespace() || c.is_control() || "\"'`)]<>*".contains(c);
-        let path = path[..path.find(ends).unwrap_or(path.len())].trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        Some((port, path.into()))
-    })
-}
-
-fn said(i: &Item) -> Option<Address> {
-    let field = match i.kind.as_str() {
-        _ if i.open => return None, // half a port could be there
-        "text" => "text",
-        "tool" => "output",
-        _ => return None,
-    };
-    i.body[field].as_str().and_then(dev_url)
 }
 
 /// What's typed: `5173`, `:5173/login`, `localhost:5173`, or a URL. `names` are the machine's own.
@@ -427,21 +390,7 @@ impl Drop for KeyboardGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::{address, dev_url};
-
-    #[test]
-    fn dev_servers_are_found() {
-        let is = |text: &str, port, path: &str| assert_eq!(dev_url(text), Some((port, path.into())), "{text}");
-        is(&format!("{}éHtTp://localhost:5000", "abc://".repeat(10000)), 5000, "");
-        is("  ➜  Local:   http://localhost:5173/", 5173, "/");
-        is("See **HTTP://127.0.0.1:3000**.", 3000, "");
-        is("(http://0.0.0.0:8000/a?b=1#c)", 8000, "/a?b=1#c");
-        is("Open http://localhost:4321/docs.", 4321, "/docs");
-        is("Docs: https://a.b:4000 and https://[::1]:8443/x", 8443, "/x");
-        for text in ["http://localhost", "http://localhost:80", "http://a.b:5173", "ftp://localhost:5173", "é://", ""] {
-            assert_eq!(dev_url(text), None, "{text}");
-        }
-    }
+    use super::address;
 
     #[test]
     fn addresses_are_read() {

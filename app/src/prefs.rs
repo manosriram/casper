@@ -50,6 +50,8 @@ pub struct Prefs {
     pub effort: Option<String>,
     /// The width of Live Preview, in pixels.
     pub preview_width: f32,
+    /// Whether the casper app on Android can follow and answer threads, over Tailscale.
+    pub phone: bool,
     /// Asking the machines takes seconds, so their last answer shows until there's a new one.
     pub machines: Vec<MachineStatus>,
 }
@@ -71,6 +73,7 @@ impl Default for Prefs {
             auto_mode: false,
             effort: None,
             preview_width: 432.,
+            phone: false,
             machines: vec![],
         }
     }

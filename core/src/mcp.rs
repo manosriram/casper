@@ -245,7 +245,7 @@ impl McpServer {
 
     pub fn has_enabled(&self) -> bool {
         let all = self.configs.read().unwrap_or_else(PoisonError::into_inner);
-        all.iter().any(|(id, c)| Integration::find(id).is_ok_and(|i| i.ready(c)))
+        crate::phone::offers_bridge() || all.iter().any(|(id, c)| Integration::find(id).is_ok_and(|i| i.ready(c)))
     }
 
     pub fn set_config(&self, id: &str, cfg: IntegrationConfig) {
@@ -406,11 +406,17 @@ pub(crate) fn random_token() -> String {
 
 // ---- Minimal HTTP/1.1 + MCP JSON-RPC 2.0 handler ----
 
-async fn handle_conn(
-    sock: &mut tokio::net::TcpStream,
-    server: &McpServer,
-    client: &reqwest::Client,
-) -> Result<(), ()> {
+/// An HTTP/1.1 request, read in full.
+pub(crate) struct Request {
+    pub method: String,
+    pub path: String,
+    /// The `Authorization` header.
+    pub auth: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+pub(crate) async fn read_request(sock: &mut tokio::net::TcpStream) -> Result<Request, ()> {
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -431,11 +437,12 @@ async fn handle_conn(
     let mut lines = head.lines();
     let req_line = lines.next().unwrap_or_default();
     let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let path = parts.next().unwrap_or_default();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or_default().to_string();
 
     let mut content_len: usize = 0;
     let mut auth = String::new();
+    let mut headers = vec![];
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
@@ -443,6 +450,7 @@ async fn handle_conn(
             } else if k.eq_ignore_ascii_case("authorization") {
                 auth = v.trim().to_string();
             }
+            headers.push((k.trim().to_string(), v.trim().to_string()));
         }
     }
 
@@ -454,6 +462,16 @@ async fn handle_conn(
         }
         body.extend_from_slice(&chunk[..n]);
     }
+    Ok(Request { method, path, auth, headers, body })
+}
+
+async fn handle_conn(
+    sock: &mut tokio::net::TcpStream,
+    server: &McpServer,
+    client: &reqwest::Client,
+) -> Result<(), ()> {
+    let Request { method, path, auth, body, .. } = read_request(sock).await?;
+    let mut chunk = [0u8; 4096];
 
     let thread = {
         let threads = server.threads.read().unwrap_or_else(PoisonError::into_inner);
@@ -515,7 +533,7 @@ async fn handle_conn(
     Ok(())
 }
 
-async fn write_http(sock: &mut tokio::net::TcpStream, status: u16, reason: &str, body: &Value) {
+pub(crate) async fn write_http(sock: &mut tokio::net::TcpStream, status: u16, reason: &str, body: &Value) {
     let bytes = body.to_string();
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bytes}",
@@ -605,6 +623,9 @@ async fn list_tools(server: &McpServer, client: &reqwest::Client) -> Vec<Value> 
             }
         }));
     }
+    if crate::phone::offers_bridge() {
+        tools.extend(phone_tools(&crate::phone::bridge_name().unwrap_or("the user's phone".into())));
+    }
     if let Some(c) = server.ready("swiggy") {
         tools.extend(server.swiggy_tools(client, c).await.unwrap_or_else(|(some, e)| {
             eprintln!("casper: {e}");
@@ -612,6 +633,39 @@ async fn list_tools(server: &McpServer, client: &reqwest::Client) -> Vec<Value> 
         }));
     }
     tools
+}
+
+/// What agents can ask the phone. Nothing here can send or change anything on it.
+fn phone_tools(phone: &str) -> Vec<Value> {
+    let days = json!({ "type": "number", "description": "How many days back to look (default 7)" });
+    let limit = json!({ "type": "number", "description": "1-50 (default 20)" });
+    vec![
+        json!({
+            "name": "phone_sms",
+            "description": format!("Read text messages on {phone}, newest first: sender, text and time. Good for sign-in codes and deliveries. Read-only."),
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string", "description": "Only messages whose text or sender contains this" },
+                "days": days, "limit": limit,
+            } }
+        }),
+        json!({
+            "name": "phone_calls",
+            "description": format!("Read the call log of {phone}, newest first: who, incoming, outgoing or missed, when and how long. Read-only."),
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string", "description": "Only calls whose number or contact name contains this" },
+                "days": days, "limit": limit,
+            } }
+        }),
+        json!({
+            "name": "phone_notifications",
+            "description": format!("Read recent notifications on {phone}, newest first: app, title, text and time. Read-only."),
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string", "description": "Only notifications whose app, title or text contains this" },
+                "hours": { "type": "number", "description": "How many hours back to look (default 24)" },
+                "limit": limit,
+            } }
+        }),
+    ]
 }
 
 /// `approved` asks the user, for the tools that need it.
@@ -632,6 +686,9 @@ async fn call_tool(
     let accounts = if matches!(name, "emails" | "email") { server.accounts() } else { vec![] };
     let said = match (of, server.ready(of)) {
         _ if !accounts.is_empty() => mail::call(&accounts, name, args).await,
+        _ if name.starts_with("phone_") => crate::phone::ask(&name["phone_".len()..], args)
+            .await
+            .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default()),
         ("backrest", Some(c)) => run_backrest(client, &c).await,
         ("immich", Some(c)) => run_immich(client, &c, args).await,
         ("brave", Some(c)) => run_brave(client, &c, args).await,

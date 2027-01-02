@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{OnceCell, mpsc, oneshot};
+use tokio::sync::{OnceCell, broadcast, mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 
 const STOP_GRACE: Duration = Duration::from_secs(8);
@@ -96,6 +96,16 @@ pub enum Update {
     Text { id: i64, delta: String },
 }
 
+/// What happens to any thread, for those not looking at one in particular, such as the phone.
+#[derive(Clone)]
+pub enum Pushed {
+    Status(Summary),
+    Update(i64, Update),
+}
+
+/// All threads, the items of one, and what happens next.
+pub type Followed = (Vec<Summary>, Option<Vec<Item>>, broadcast::Receiver<Pushed>);
+
 type Sink = Box<dyn Fn(Update) + Send>;
 type OnStatus = Box<dyn Fn(Summary) + Send + Sync>;
 type Res<T> = Result<T, String>;
@@ -140,6 +150,7 @@ struct State {
     store: Store,
     live: HashMap<i64, Live>,
     open: Option<(i64, Sink)>,
+    pushed: broadcast::Sender<Pushed>,
     generation: u64,
     // shortcut: in memory, as quitting ends the agents too. Move to the store if jobs should outlive casper.
     work: HashMap<i64, Work>,
@@ -195,11 +206,25 @@ impl State {
     }
 
     fn show(&self, id: i64, update: Update) {
+        let _ = self.pushed.send(Pushed::Update(id, update.clone()));
         if let Some((open, sink)) = &self.open
             && *open == id
         {
             sink(update);
         }
+    }
+
+    /// A thread's items as they are now. Streaming text is saved when its block ends; until then the newest version
+    /// is in memory.
+    fn items_now(&self, id: i64) -> Res<Vec<Item>> {
+        self.thread(id)?;
+        let mut items = self.store.items(id).map_err(err)?;
+        if let Some(text) = self.live.get(&id).and_then(|l| l.text.as_ref())
+            && let Some(item) = items.iter_mut().find(|i| i.id == text.id)
+        {
+            *item = text.clone();
+        }
+        Ok(items)
     }
 
     fn add(&self, id: i64, kind: &str, open: bool, body: Value) -> Res<Item> {
@@ -490,7 +515,9 @@ impl State {
 impl Manager {
     /// `path` is where to look for the CLIs. Without it, that's the login shell's `PATH`.
     pub fn new(store: Store, path: Option<String>, on_status: OnStatus) -> Arc<Self> {
-        let state = State { store, live: HashMap::new(), open: None, generation: 0, work: HashMap::new(), ready: vec![] };
+        let pushed = broadcast::channel(1024).0;
+        let state =
+            State { store, live: HashMap::new(), open: None, pushed, generation: 0, work: HashMap::new(), ready: vec![] };
         Arc::new(Self {
             state: Mutex::new(state),
             on_status,
@@ -656,7 +683,9 @@ impl Manager {
 
     fn announce(&self, s: &State, id: i64) {
         if let Ok(thread) = s.thread(id) {
-            (self.on_status)(s.summary(thread));
+            let summary = s.summary(thread);
+            let _ = s.pushed.send(Pushed::Status(summary.clone()));
+            (self.on_status)(summary);
         }
     }
 
@@ -669,17 +698,18 @@ impl Manager {
     /// Streams this thread to `sink`, in place of the one that was open.
     pub fn open(&self, id: i64, sink: Sink) -> Res<()> {
         let mut s = self.lock();
-        s.thread(id)?;
-        let mut items = s.store.items(id).map_err(err)?;
-        // Streaming text is saved when its block ends; until then the newest version is in memory.
-        if let Some(text) = s.live.get(&id).and_then(|l| l.text.as_ref())
-            && let Some(item) = items.iter_mut().find(|i| i.id == text.id)
-        {
-            *item = text.clone();
-        }
+        let items = s.items_now(id)?;
         sink(Update::Items { items });
         s.open = Some((id, sink));
         Ok(())
+    }
+
+    /// All threads, a thread's items if one is asked for, and what happens from then on, with nothing missed between.
+    pub fn follow(&self, id: Option<i64>) -> Res<Followed> {
+        let s = self.lock();
+        let all = s.store.threads().map_err(err)?.into_iter().map(|t| s.summary(t)).collect();
+        let items = id.map(|id| s.items_now(id)).transpose()?;
+        Ok((all, items, s.pushed.subscribe()))
     }
 
     /// `then` are the ones the agent can give jobs to.

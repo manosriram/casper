@@ -5,6 +5,7 @@ mod login;
 pub mod machines;
 mod mail;
 pub mod mcp;
+pub mod phone;
 pub mod preview;
 mod remote;
 pub mod store;
