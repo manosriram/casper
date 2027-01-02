@@ -2,13 +2,50 @@
 
 use crate::agent::own_session;
 use crate::machines;
-use crate::store::Machine;
+use crate::store::{Item, Machine};
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::process::{Child, Command};
+
+/// A port, and the path after it.
+pub type Address = (u16, String);
+
+pub const LOCAL_HOSTS: [&str; 5] = ["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "[::]"];
+
+/// The first dev server's address in `text`.
+pub fn dev_url(text: &str) -> Option<Address> {
+    text.match_indices("://").find_map(|(at, _)| {
+        let prefix = &text.as_bytes()[..at];
+        if !prefix.last_chunk::<4>().is_some_and(|s| s.eq_ignore_ascii_case(b"http"))
+            && !prefix.last_chunk::<5>().is_some_and(|s| s.eq_ignore_ascii_case(b"https"))
+        {
+            return None;
+        }
+        let rest = &text[at + 3..];
+        let host = LOCAL_HOSTS.iter().find(|h| rest.get(..h.len()).is_some_and(|r| r.eq_ignore_ascii_case(h)))?;
+        let rest = rest[host.len()..].strip_prefix(':')?;
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let port = rest[..digits].parse().ok().filter(|p| *p >= 1000)?;
+        let path = Some(&rest[digits..]).filter(|p| p.starts_with('/')).unwrap_or_default();
+        let ends = |c: char| c.is_whitespace() || c.is_control() || "\"'`)]<>*".contains(c);
+        let path = path[..path.find(ends).unwrap_or(path.len())].trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        Some((port, path.into()))
+    })
+}
+
+/// The dev server an item mentions, once it's done.
+pub fn said(i: &Item) -> Option<Address> {
+    let field = match i.kind.as_str() {
+        _ if i.open => return None, // half a port could be there
+        "text" => "text",
+        "tool" => "output",
+        _ => return None,
+    };
+    i.body[field].as_str().and_then(dev_url)
+}
 
 #[derive(Clone, Debug)]
 pub struct PreviewTarget {
@@ -174,4 +211,23 @@ pub async fn detect_ports(machine: &Machine, path: &str) -> Vec<u16> {
         .filter_map(|l| l.trim().parse::<u16>().ok())
         .filter(|&p| (3000..=9999).contains(&p))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dev_url;
+
+    #[test]
+    fn dev_servers_are_found() {
+        let is = |text: &str, port, path: &str| assert_eq!(dev_url(text), Some((port, path.into())), "{text}");
+        is(&format!("{}éHtTp://localhost:5000", "abc://".repeat(10000)), 5000, "");
+        is("  ➜  Local:   http://localhost:5173/", 5173, "/");
+        is("See **HTTP://127.0.0.1:3000**.", 3000, "");
+        is("(http://0.0.0.0:8000/a?b=1#c)", 8000, "/a?b=1#c");
+        is("Open http://localhost:4321/docs.", 4321, "/docs");
+        is("Docs: https://a.b:4000 and https://[::1]:8443/x", 8443, "/x");
+        for text in ["http://localhost", "http://localhost:80", "http://a.b:5173", "ftp://localhost:5173", "é://", ""] {
+            assert_eq!(dev_url(text), None, "{text}");
+        }
+    }
 }

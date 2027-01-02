@@ -163,6 +163,7 @@ object I {
     val globe = icon(circle(8f, 8f, 5.5f) + "M2.5 8h11M8 2.5c-2 2-2 9 0 11M8 2.5c2 2 2 9 0 11")
     val wrench = icon("M10.5 2.5a3 3 0 0 0-2.8 4L3 11.2 4.8 13l4.7-4.7a3 3 0 0 0 4-2.8l-1.8 1.8-1.7-.5-.5-1.7z")
     val stop = icon("M5 5h6v6H5z", filled = "M5 5h6v6H5z")
+    val reload = icon("M13 8a5 5 0 1 1-1.5-3.5L13 6M13 3v3h-3")
     val link = icon("M6.5 9.5l3-3M7 4.5l1-1a2.5 2.5 0 0 1 3.5 3.5l-1 1M9 11.5l-1 1A2.5 2.5 0 0 1 4.5 9l1-1")
 }
 

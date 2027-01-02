@@ -1,5 +1,10 @@
 package com.manosriram.casper
 
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -47,9 +53,12 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -315,18 +324,38 @@ private fun NewThread() {
     // ponytail: folders are the ones this machine's threads use. Let people type one if they start elsewhere.
     val folders = Casper.threads.filter { it.machine == m?.id }.map { it.folder }.distinct().ifEmpty { listOf("~") }
     val f = folder?.takeIf { it in folders } ?: folders.first()
-    Box(Modifier.fillMaxSize().padding(12.dp, 24.dp, 12.dp, 80.dp), Alignment.Center) {
-        if (m == null || c == null || mod == null) {
+    if (m == null || c == null || mod == null) {
+        Box(Modifier.fillMaxSize().padding(24.dp), Alignment.Center) {
             T(if (Casper.connected) "casper has no CLI it can use on this Mac." else "Connecting to casper…", color = Tok.fg2)
-            return@Box
         }
+        return
+    }
+    // Centred a little above the middle, as on the desktop. The spacers give way to the keyboard.
+    Column(Modifier.fillMaxSize().padding(12.dp, 16.dp)) {
+        Spacer(Modifier.weight(1f))
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // `@name` at the end picks a machine, as on the desktop. The picker then shows it, so the word goes.
+            val mention = Regex("(^|\\s)@([\\w-]*)$").find(text)
+            val hits = mention?.let { w -> machines.filter { it.name.startsWith(w.groupValues[2], ignoreCase = true) } }.orEmpty()
+            hits.forEach { hit ->
+                Row(
+                    Modifier.fillMaxWidth().height(48.dp).clip(r8).background(Tok.raise).clickable {
+                        machine = hit.id
+                        text = text.substring(0, mention!!.range.first + mention.groupValues[1].length)
+                    }.padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Ico(I.node, Tok.fg2, 14.dp)
+                    T("@${hit.name}", Modifier.weight(1f), lines = 1)
+                    if (hit.local) T("This Mac", size = 12.sp, color = Tok.fg2)
+                }
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Pick({ Ico(I.node, Tok.fg2, 14.dp) }, "@${m.name}", "Machine", machines.map { Triple(it.id, "@${it.name}", "") }) { machine = it }
                 Pick({ Ico(I.folder, Tok.fg2, 14.dp) }, f.trimEnd('/').substringAfterLast('/').ifEmpty { f }, "Folder", folders.map { Triple(it, it, "") }) { folder = it }
             }
             Composer(
-                "What should the agent do?", false, text, { text = it },
+                "What should the agent do? Type @ for a machine.", false, text, { text = it },
                 foot = {
                     val all = clis.flatMap { x -> x.models.map { Triple(x.id to it.id, it.name, x.name) } }
                     Pick({ CliIcon(c.id) }, mod.name, "Model", all) { (x, y) -> cli = x; model = y }
@@ -334,12 +363,71 @@ private fun NewThread() {
                 minHeight = 88.dp,
             ) { Casper.create(it, c.id, mod.id, m.id, f) }
         }
+        Spacer(Modifier.weight(1.4f))
     }
 }
 
+/** The thread's dev server, through casper. */
 @Composable
 private fun Preview(t: ThreadInfo) {
-    Box(Modifier.fillMaxSize().padding(32.dp), Alignment.Center) {
-        T("Nothing to preview yet. It opens here once the agent starts a dev server.", color = Tok.fg2)
+    var port by rememberSaveable(t.id) { mutableStateOf<Int?>(null) }
+    var tries by remember(t.id) { mutableStateOf(0) }
+    var opened by remember(t.id) { mutableStateOf<Result<Pair<String, String>>?>(null) }
+    var failed by remember(t.id) { mutableStateOf<String?>(null) }
+    LaunchedEffect(t.id, port, tries) {
+        opened = null
+        failed = null
+        opened = Casper.preview(t.id, port)
+    }
+    val retry: () -> Unit = { tries++ }
+    val result = opened
+    when {
+        result == null -> Box(Modifier.fillMaxSize(), Alignment.Center) { T("Opening the preview…", color = Tok.fg2) }
+        result.isFailure -> Unreachable(result.exceptionOrNull()?.message ?: "Couldn't open the preview.", retry) { port = it }
+        else -> Column(Modifier.fillMaxSize()) {
+            val (url, display) = result.getOrThrow()
+            var web by remember { mutableStateOf<WebView?>(null) }
+            Row(Modifier.fillMaxWidth().height(40.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatusDot(if (failed == null) Dot.On else Dot.Off)
+                T(display, Modifier.weight(1f), 12.sp, Tok.fg2, mono = true, lines = 1)
+                Tap(I.reload, "Reload") { failed = null; web?.reload() }
+            }
+            failed?.let { Unreachable(it, { failed = null; web?.reload() }) { p -> port = p } } ?: AndroidView(
+                { context ->
+                    WebView(context).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        webViewClient = object : WebViewClient() {
+                            override fun onReceivedError(view: WebView, req: WebResourceRequest, error: WebResourceError) {
+                                if (req.isForMainFrame) failed = "Couldn't load $display: ${error.description}."
+                            }
+                            override fun onReceivedHttpError(view: WebView, req: WebResourceRequest, res: WebResourceResponse) {
+                                if (req.isForMainFrame && res.statusCode >= 500) failed = "$display answered ${res.statusCode}. Is the dev server still running?"
+                            }
+                        }
+                        loadUrl(url)
+                        web = this
+                    }
+                },
+                Modifier.fillMaxSize(),
+            )
+        }
+    }
+}
+
+/** Why the preview can't show, with a way to try again or pick another port. */
+@Composable
+private fun Unreachable(said: String, retry: () -> Unit, open: (Int) -> Unit) {
+    var typed by rememberSaveable { mutableStateOf("") }
+    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically)) {
+        T("Nothing to show", size = 16.sp, weight = Medium)
+        T(said, color = Tok.fg2)
+        Button("Try Again", Modifier.fillMaxWidth(), primary = true, onClick = retry)
+        Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.weight(1f)) {
+                Field("Or open a port", typed, "5173", KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Go)) { typed = it.filter(Char::isDigit).take(5) }
+            }
+            Button("Open", enabled = typed.isNotEmpty()) { typed.toIntOrNull()?.let(open) }
+        }
     }
 }

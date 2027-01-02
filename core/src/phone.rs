@@ -2,14 +2,18 @@
 //!
 //! Every request carries the pairing code as a bearer token. `GET /api/events` stays open and sends one JSON object per
 //! line: the threads, the items of the thread asked for, then whatever changes.
+//!
+//! Live Preview has a port of its own, one above, that passes everything on to the dev server last opened. A web view
+//! can't add a header to each request, so the first one has the code in its query, and casper answers with a cookie.
 
 use crate::agent::Provider;
 use crate::mcp::{Request, get_secret, read_request, set_secret, write_http};
+use crate::preview::said;
 use crate::threads::{Manager, Pushed, Status, Summary, Update};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -26,6 +30,18 @@ pub struct Server {
     pub addr: SocketAddr,
     pub code: String,
     _stop: watch::Sender<()>,
+}
+
+/// What every connection needs.
+struct Shared {
+    core: Arc<Manager>,
+    /// The code without its dashes.
+    token: String,
+    /// Where Live Preview is.
+    preview_addr: SocketAddr,
+    /// The dev server it passes requests on to, such as `http://localhost:5173`.
+    preview: Mutex<Option<String>>,
+    http: reqwest::Client,
 }
 
 impl Server {
@@ -45,23 +61,19 @@ impl Server {
 
     /// Listens on `addr`, taking `code`. Tests use a loopback address.
     pub async fn start_on(core: Arc<Manager>, addr: SocketAddr, code: String) -> Result<Self, String> {
-        let listener = TcpListener::bind(addr).await.map_err(|e| format!("Couldn't listen on {addr}: {e}"))?;
-        let addr = listener.local_addr().map_err(|e| e.to_string())?;
-        let (stop, stopped) = watch::channel(());
+        let bind = |addr: SocketAddr| async move {
+            let listener = TcpListener::bind(addr).await.map_err(|e| format!("Couldn't listen on {addr}: {e}"))?;
+            let addr = listener.local_addr().map_err(|e| e.to_string())?;
+            Ok::<_, String>((listener, addr))
+        };
+        let (api, addr) = bind(addr).await?;
+        let (web, preview_addr) = bind(SocketAddr::new(addr.ip(), if addr.port() == PORT { PORT + 1 } else { 0 })).await?;
+        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
         let token = code.replace('-', "");
-        tokio::spawn({
-            let mut stopped = stopped.clone();
-            async move {
-                loop {
-                    let sock = tokio::select! {
-                        _ = stopped.changed() => break,
-                        accepted = listener.accept() => match accepted { Ok((sock, _)) => sock, Err(_) => continue },
-                    };
-                    let (core, token, stopped) = (core.clone(), token.clone(), stopped.clone());
-                    tokio::spawn(async move { serve(sock, &core, &token, stopped).await });
-                }
-            }
-        });
+        let shared = Arc::new(Shared { core, token, preview_addr, preview: Mutex::default(), http });
+        let (stop, stopped) = watch::channel(());
+        accept(api, shared.clone(), stopped.clone(), |sock, shared, stopped| async move { serve(sock, &shared, stopped).await });
+        accept(web, shared, stopped, |sock, shared, _| async move { proxy(sock, &shared).await });
         Ok(Self { addr, code, _stop: stop })
     }
 
@@ -69,6 +81,24 @@ impl Server {
     pub fn forget() -> Result<(), String> {
         set_secret(ACCOUNT, "")
     }
+}
+
+/// Takes connections until the server stops, each in a task of its own.
+fn accept<F: Future<Output = ()> + Send + 'static>(
+    listener: TcpListener,
+    shared: Arc<Shared>,
+    mut stopped: watch::Receiver<()>,
+    each: fn(TcpStream, Arc<Shared>, watch::Receiver<()>) -> F,
+) {
+    tokio::spawn(async move {
+        loop {
+            let sock = tokio::select! {
+                _ = stopped.changed() => break,
+                accepted = listener.accept() => match accepted { Ok((sock, _)) => sock, Err(_) => continue },
+            };
+            tokio::spawn(each(sock, shared.clone(), stopped.clone()));
+        }
+    });
 }
 
 /// `K7QM-2XPA-9DRT`: about 59 bits, typed on a phone in a few seconds.
@@ -118,10 +148,15 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-async fn serve(mut sock: TcpStream, core: &Arc<Manager>, token: &str, stopped: watch::Receiver<()>) {
+/// The code as sent, however it was typed.
+fn typed(code: &str) -> String {
+    code.replace('-', "").to_uppercase()
+}
+
+async fn serve(mut sock: TcpStream, shared: &Shared, stopped: watch::Receiver<()>) {
+    let core = &shared.core;
     let Ok(req) = read_request(&mut sock).await else { return };
-    let sent = req.auth.strip_prefix("Bearer ").unwrap_or_default().replace('-', "").to_uppercase();
-    if !same(&sent, token) {
+    if !same(&typed(req.auth.strip_prefix("Bearer ").unwrap_or_default()), &shared.token) {
         return write_http(&mut sock, 401, "Unauthorized", &json!({ "error": "The pairing code is wrong." })).await;
     }
     let (path, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
@@ -133,6 +168,10 @@ async fn serve(mut sock: TcpStream, core: &Arc<Manager>, token: &str, stopped: w
         }
         ("GET", ["api", "machines"]) => machines(core).await,
         ("POST", ["api", "threads"]) => create(core, &req).await,
+        ("POST", ["api", "threads", id, "preview"]) => match id.parse() {
+            Ok(id) => preview(shared, id, &req).await,
+            Err(_) => Err("No such thread.".into()),
+        },
         ("POST", ["api", "threads", id, what]) => match id.parse() {
             Ok(id) => act(core, id, what, &req).await,
             Err(_) => Err("No such thread.".into()),
@@ -173,6 +212,82 @@ async fn create(core: &Arc<Manager>, req: &Request) -> Result<Value, String> {
     let (folder, model, said) = (text(&b, "folder")?, text(&b, "model")?, text(&b, "text")?);
     let summary = core.create(folder, provider, model, said, vec![], b["machine"].as_i64()).await?;
     Ok(thread(&summary, &names(core)))
+}
+
+/// Opens the dev server of a thread's machine for Live Preview: the port asked for, else the last one the thread
+/// mentioned, else one that's listening. Answers with the address the phone loads, code included.
+async fn preview(shared: &Shared, id: i64, req: &Request) -> Result<Value, String> {
+    let b = body(req);
+    let (all, items, _) = shared.core.follow(Some(id))?;
+    let machine = all.iter().find(|s| s.thread.id == id).ok_or("No such thread.")?.thread.machine_id;
+    let asked = b["port"].as_u64().and_then(|p| u16::try_from(p).ok()).map(|p| (p, b["path"].as_str().unwrap_or("").to_string()));
+    let found = || items.unwrap_or_default().iter().rev().find_map(said);
+    let (port, path) = match asked.or_else(found) {
+        Some(a) => a,
+        None => match shared.core.detect_ports(Some(machine)).await.first() {
+            Some(&p) => (p, String::new()),
+            None => return Err("No dev server is running for this thread yet.".into()),
+        },
+    };
+    let target = shared.core.open_preview(Some(machine), port, &path).await?;
+    let base = target.url.find("://").and_then(|at| target.url[at + 3..].find('/').map(|end| at + 3 + end));
+    let (base, path) = target.url.split_at(base.unwrap_or(target.url.len()));
+    *shared.preview.lock().unwrap_or_else(PoisonError::into_inner) = Some(base.to_string());
+    let path = if path.is_empty() { "/" } else { path };
+    let sep = if path.contains('?') { '&' } else { '?' };
+    let url = format!("http://{}{path}{sep}casper={}", shared.preview_addr, shared.token);
+    Ok(json!({ "url": url, "display": target.display }))
+}
+
+/// Passes a request on to the dev server, once the phone has the cookie. HMR's web socket doesn't get through.
+// ponytail: one preview at a time, for the whole tailnet's one phone. Keep one per phone if there are more.
+async fn proxy(mut sock: TcpStream, shared: &Shared) {
+    let Ok(req) = read_request(&mut sock).await else { return };
+    let (path, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
+    let (ours, theirs): (Vec<&str>, Vec<&str>) = query.split('&').filter(|q| !q.is_empty()).partition(|q| q.starts_with("casper="));
+    if let Some(code) = ours.first().and_then(|q| q.strip_prefix("casper=")) {
+        if !same(&typed(code), &shared.token) {
+            return write_http(&mut sock, 401, "Unauthorized", &json!({ "error": "The pairing code is wrong." })).await;
+        }
+        let back = if theirs.is_empty() { path.to_string() } else { format!("{path}?{}", theirs.join("&")) };
+        let head = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {back}\r\nSet-Cookie: casper={}; Path=/; HttpOnly; SameSite=Lax\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            shared.token
+        );
+        let _ = sock.write_all(head.as_bytes()).await;
+        return;
+    }
+    let header = |name: &str| req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+    let cookies: Vec<&str> = header("cookie").unwrap_or_default().split(';').map(str::trim).collect();
+    let (ours, theirs): (Vec<&str>, Vec<&str>) = cookies.into_iter().partition(|c| c.starts_with("casper="));
+    if !ours.iter().any(|c| same(&typed(&c["casper=".len()..]), &shared.token)) {
+        return write_http(&mut sock, 401, "Unauthorized", &json!({ "error": "Open Live Preview from the casper app." })).await;
+    }
+    let Some(base) = shared.preview.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+        return write_http(&mut sock, 404, "Not Found", &json!({ "error": "No preview is open." })).await;
+    };
+    let Ok(method) = reqwest::Method::from_bytes(req.method.as_bytes()) else { return };
+    let mut out = shared.http.request(method, format!("{base}{}", req.path)).body(req.body.clone());
+    let skip = ["host", "connection", "content-length", "cookie", "accept-encoding", "upgrade"];
+    for (k, v) in req.headers.iter().filter(|(k, _)| !skip.iter().any(|s| k.eq_ignore_ascii_case(s))) {
+        out = out.header(k, v);
+    }
+    if !theirs.iter().all(|c| c.is_empty()) {
+        out = out.header("cookie", theirs.join("; "));
+    }
+    let answer = match out.send().await {
+        Ok(a) => a,
+        Err(e) => return write_http(&mut sock, 502, "Bad Gateway", &json!({ "error": format!("The dev server didn't answer: {e}") })).await,
+    };
+    let mut head = format!("HTTP/1.1 {} {}\r\n", answer.status().as_u16(), answer.status().canonical_reason().unwrap_or(""));
+    let drop = ["transfer-encoding", "connection", "content-length", "keep-alive"];
+    for (k, v) in answer.headers().iter().filter(|(k, _)| !drop.contains(&k.as_str())) {
+        head.push_str(&format!("{k}: {}\r\n", v.to_str().unwrap_or_default()));
+    }
+    let body = answer.bytes().await.unwrap_or_default();
+    head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()));
+    let _ = sock.write_all(head.as_bytes()).await;
+    let _ = sock.write_all(&body).await;
 }
 
 /// The machines, and the CLIs and models of this one.

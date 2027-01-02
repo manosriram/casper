@@ -412,6 +412,7 @@ pub(crate) struct Request {
     pub path: String,
     /// The `Authorization` header.
     pub auth: String,
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
@@ -441,6 +442,7 @@ pub(crate) async fn read_request(sock: &mut tokio::net::TcpStream) -> Result<Req
 
     let mut content_len: usize = 0;
     let mut auth = String::new();
+    let mut headers = vec![];
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
@@ -448,6 +450,7 @@ pub(crate) async fn read_request(sock: &mut tokio::net::TcpStream) -> Result<Req
             } else if k.eq_ignore_ascii_case("authorization") {
                 auth = v.trim().to_string();
             }
+            headers.push((k.trim().to_string(), v.trim().to_string()));
         }
     }
 
@@ -459,7 +462,7 @@ pub(crate) async fn read_request(sock: &mut tokio::net::TcpStream) -> Result<Req
         }
         body.extend_from_slice(&chunk[..n]);
     }
-    Ok(Request { method, path, auth, body })
+    Ok(Request { method, path, auth, headers, body })
 }
 
 async fn handle_conn(
@@ -467,7 +470,7 @@ async fn handle_conn(
     server: &McpServer,
     client: &reqwest::Client,
 ) -> Result<(), ()> {
-    let Request { method, path, auth, body } = read_request(sock).await?;
+    let Request { method, path, auth, body, .. } = read_request(sock).await?;
     let mut chunk = [0u8; 4096];
 
     let thread = {

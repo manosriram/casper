@@ -212,6 +212,14 @@ object Casper {
         },
     ) { j -> ThreadInfo(j).let { put(it); open(it.id) } }
 
+    /** Opens Live Preview for a thread: the address to load and what to call it, or what went wrong. */
+    suspend fun preview(id: Long, port: Int? = null): Result<Pair<String, String>> = try {
+        val j = io("POST", "/api/threads/$id/preview", JSONObject().apply { if (port != null) put("port", port) })
+        Result.success(j.getString("url") to j.optString("display"))
+    } catch (e: IOException) {
+        Result.failure(e)
+    }
+
     private suspend fun io(method: String, path: String, body: JSONObject? = null) =
         withContext(Dispatchers.IO) { call(host ?: throw IOException("Not paired."), code, method, path, body) }
 
