@@ -3,6 +3,9 @@
 //! Every request carries the pairing code as a bearer token. `GET /api/events` stays open and sends one JSON object per
 //! line: the threads, the items of the thread asked for, then whatever changes.
 //!
+//! Device Bridge: the phone keeps `GET /api/bridge` open while it's willing to answer. casper sends questions about its
+//! texts, calls and notifications down it, for agents to ask through casper's MCP server, and the phone posts the answers.
+//!
 //! Live Preview has a port of its own, one above, that passes everything on to the dev server last opened. A web view
 //! can't add a header to each request, so the first one has the code in its query, and casper answers with a cookie.
 
@@ -13,11 +16,12 @@ use crate::threads::{Manager, Pushed, Status, Summary, Update};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 pub const PORT: u16 = 7420;
 /// The Keychain account the pairing code is kept under.
@@ -81,6 +85,83 @@ impl Server {
     pub fn forget() -> Result<(), String> {
         set_secret(ACCOUNT, "")
     }
+}
+
+// ---- Device Bridge ----
+
+/// The phone that answers, as the connection it came in on and what it's called.
+// ponytail: one phone, for the one server a process has. Key these by phone if there are more.
+static BRIDGE: Mutex<Option<(u64, String, mpsc::UnboundedSender<Value>)>> = Mutex::new(None);
+type Answer = oneshot::Sender<Result<Value, String>>;
+/// Questions without an answer yet, by their id.
+static WAITING: Mutex<Option<HashMap<u64, Answer>>> = Mutex::new(None);
+static NEXT: AtomicU64 = AtomicU64::new(1);
+/// Whether a phone has answered since casper started. Agents only get its tools then, and keep them if it goes away,
+/// as they learn their tools when they start.
+static SEEN: AtomicBool = AtomicBool::new(false);
+
+pub fn offers_bridge() -> bool {
+    SEEN.load(Ordering::Relaxed)
+}
+
+/// What the phone that answers is called, if one does right now.
+pub fn bridge_name() -> Option<String> {
+    BRIDGE.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|b| b.1.clone())
+}
+
+/// Asks the phone `what` (`sms`, `calls` or `notifications`), and waits a while for its answer.
+pub async fn ask(what: &str, args: &Value) -> Result<Value, String> {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (answer, answered) = oneshot::channel();
+    WAITING.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default().insert(id, answer);
+    let sent = BRIDGE.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|b| b.2.send(json!({ "type": "ask", "id": id, "what": what, "args": args })));
+    let result = match sent {
+        Some(Ok(())) => match tokio::time::timeout(Duration::from_secs(20), answered).await {
+            Ok(Ok(said)) => said,
+            _ => Err("The phone didn't answer in time.".into()),
+        },
+        _ => Err("No phone is answering. Turn on Device Bridge in the casper app on the phone.".into()),
+    };
+    WAITING.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default().remove(&id);
+    result
+}
+
+/// Sends the phone questions until it hangs up or another phone takes over.
+async fn bridge(mut sock: TcpStream, name: String, mut stopped: watch::Receiver<()>) {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    if send(&mut sock, head, &[json!({ "type": "ready" })]).await.is_err() {
+        return;
+    }
+    let (asks, mut asked) = mpsc::unbounded_channel();
+    let me = NEXT.fetch_add(1, Ordering::Relaxed);
+    *BRIDGE.lock().unwrap_or_else(PoisonError::into_inner) = Some((me, name, asks));
+    SEEN.store(true, Ordering::Relaxed);
+    let mut ping = tokio::time::interval(Duration::from_secs(20));
+    loop {
+        let line = tokio::select! {
+            _ = stopped.changed() => break,
+            _ = ping.tick() => json!({ "type": "ping" }),
+            got = asked.recv() => match got { Some(ask) => ask, None => break },
+        };
+        if send(&mut sock, "", &[line]).await.is_err() {
+            break;
+        }
+    }
+    let mut now = BRIDGE.lock().unwrap_or_else(PoisonError::into_inner);
+    if now.as_ref().is_some_and(|b| b.0 == me) {
+        *now = None;
+    }
+}
+
+fn answered(id: u64, req: &Request) -> Result<Value, String> {
+    let b = body(req);
+    let said = match b["error"].as_str() {
+        Some(e) => Err(e.to_string()),
+        None => Ok(b["result"].clone()),
+    };
+    let waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default().remove(&id);
+    waiting.ok_or("Nobody waits for this answer any more.")?.send(said).map_err(|_| "Nobody waits for this answer any more.")?;
+    Ok(json!({}))
 }
 
 /// Takes connections until the server stops, each in a task of its own.
@@ -166,6 +247,11 @@ async fn serve(mut sock: TcpStream, shared: &Shared, stopped: watch::Receiver<()
             let thread = query.split('&').find_map(|q| q.strip_prefix("thread=")).and_then(|t| t.parse().ok());
             return events(sock, core, thread, stopped).await;
         }
+        ("GET", ["api", "bridge"]) => {
+            let name = query.split('&').find_map(|q| q.strip_prefix("name=")).map(unescape).unwrap_or("Phone".into());
+            return bridge(sock, name, stopped).await;
+        }
+        ("POST", ["api", "bridge", id]) => id.parse().map_err(|_| "No such question.".to_string()).and_then(|id| answered(id, &req)),
         ("GET", ["api", "machines"]) => machines(core).await,
         ("POST", ["api", "threads"]) => create(core, &req).await,
         ("POST", ["api", "threads", id, "preview"]) => match id.parse() {
@@ -182,6 +268,22 @@ async fn serve(mut sock: TcpStream, shared: &Shared, stopped: watch::Receiver<()
         Ok(v) => write_http(&mut sock, 200, "OK", &v).await,
         Err(e) => write_http(&mut sock, 400, "Bad Request", &json!({ "error": e })).await,
     }
+}
+
+/// `Pixel%209` as `Pixel 9`.
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (hex, b[i]) {
+            (Some(v), _) => (out.push(v), i += 3),
+            (None, b'+') => (out.push(b' '), i += 1),
+            (None, c) => (out.push(c), i += 1),
+        };
+    }
+    String::from_utf8_lossy(&out).into()
 }
 
 fn body(req: &Request) -> Value {
@@ -390,6 +492,13 @@ mod tests {
         assert!(in_tailnet(Ipv4Addr::new(100, 127, 255, 1)));
         assert!(!in_tailnet(Ipv4Addr::new(100, 128, 0, 1)));
         assert!(!in_tailnet(Ipv4Addr::new(192, 168, 1, 2)));
+    }
+
+    #[test]
+    fn names_come_unescaped() {
+        assert_eq!(unescape("Pixel%209"), "Pixel 9");
+        assert_eq!(unescape("Mano%27s+phone"), "Mano's phone");
+        assert_eq!(unescape("50%"), "50%");
     }
 
     #[test]

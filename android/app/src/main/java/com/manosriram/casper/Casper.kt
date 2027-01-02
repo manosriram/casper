@@ -64,16 +64,23 @@ object Casper {
     var machines by mutableStateOf(listOf<Machine>()); private set
     var clis by mutableStateOf(listOf<Cli>()); private set
 
-    private lateinit var prefs: SharedPreferences
+    lateinit var prefs: SharedPreferences; private set
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var follow: Job? = null
 
+    /** Reads the pairing, and follows the threads. */
     fun init(context: Context) {
+        val first = !::prefs.isInitialized
+        load(context)
+        if (first && host != null) connect()
+    }
+
+    /** Only reads the pairing. Device Bridge needs nothing else, and runs without the app. */
+    fun load(context: Context) {
         if (::prefs.isInitialized) return
         prefs = context.getSharedPreferences("casper", Context.MODE_PRIVATE)
         host = prefs.getString("host", null)
         code = prefs.getString("code", "").orEmpty()
-        if (host != null) connect()
     }
 
     val thread: ThreadInfo? get() = threads.firstOrNull { it.id == current }
@@ -95,7 +102,7 @@ object Casper {
 
     fun unpair() {
         follow?.cancel()
-        prefs.edit().clear().apply()
+        prefs.edit().remove("host").remove("code").apply()
         host = null; code = ""; connected = false
         threads.clear(); items.clear(); current = null
     }
@@ -223,7 +230,7 @@ object Casper {
     private suspend fun io(method: String, path: String, body: JSONObject? = null) =
         withContext(Dispatchers.IO) { call(host ?: throw IOException("Not paired."), code, method, path, body) }
 
-    private fun open(method: String, path: String) = connection(host ?: throw IOException("Not paired."), code, method, path)
+    fun open(method: String, path: String) = connection(host ?: throw IOException("Not paired."), code, method, path)
 
     private fun connection(host: String, code: String, method: String, path: String): HttpURLConnection {
         val base = if (':' in host) host else "$host:7420"
@@ -234,6 +241,8 @@ object Casper {
             setRequestProperty("Authorization", "Bearer $code")
         }
     }
+
+    fun call(method: String, path: String, body: JSONObject? = null) = call(host ?: throw IOException("Not paired."), code, method, path, body)
 
     private fun call(host: String, code: String, method: String, path: String, body: JSONObject? = null): JSONObject {
         val c = connection(host, code, method, path)
@@ -253,7 +262,7 @@ object Casper {
         }
     }
 
-    private fun error(c: HttpURLConnection): String {
+    fun error(c: HttpURLConnection): String {
         val said = c.errorStream?.bufferedReader()?.readText().orEmpty()
         return runCatching { JSONObject(said).getString("error") }.getOrDefault("casper answered ${c.responseCode}.")
     }

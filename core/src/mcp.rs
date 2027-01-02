@@ -245,7 +245,7 @@ impl McpServer {
 
     pub fn has_enabled(&self) -> bool {
         let all = self.configs.read().unwrap_or_else(PoisonError::into_inner);
-        all.iter().any(|(id, c)| Integration::find(id).is_ok_and(|i| i.ready(c)))
+        crate::phone::offers_bridge() || all.iter().any(|(id, c)| Integration::find(id).is_ok_and(|i| i.ready(c)))
     }
 
     pub fn set_config(&self, id: &str, cfg: IntegrationConfig) {
@@ -623,6 +623,9 @@ async fn list_tools(server: &McpServer, client: &reqwest::Client) -> Vec<Value> 
             }
         }));
     }
+    if crate::phone::offers_bridge() {
+        tools.extend(phone_tools(&crate::phone::bridge_name().unwrap_or("the user's phone".into())));
+    }
     if let Some(c) = server.ready("swiggy") {
         tools.extend(server.swiggy_tools(client, c).await.unwrap_or_else(|(some, e)| {
             eprintln!("casper: {e}");
@@ -630,6 +633,39 @@ async fn list_tools(server: &McpServer, client: &reqwest::Client) -> Vec<Value> 
         }));
     }
     tools
+}
+
+/// What agents can ask the phone. Nothing here can send or change anything on it.
+fn phone_tools(phone: &str) -> Vec<Value> {
+    let days = json!({ "type": "number", "description": "How many days back to look (default 7)" });
+    let limit = json!({ "type": "number", "description": "1-50 (default 20)" });
+    vec![
+        json!({
+            "name": "phone_sms",
+            "description": format!("Read text messages on {phone}, newest first: sender, text and time. Good for sign-in codes and deliveries. Read-only."),
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string", "description": "Only messages whose text or sender contains this" },
+                "days": days, "limit": limit,
+            } }
+        }),
+        json!({
+            "name": "phone_calls",
+            "description": format!("Read the call log of {phone}, newest first: who, incoming, outgoing or missed, when and how long. Read-only."),
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string", "description": "Only calls whose number or contact name contains this" },
+                "days": days, "limit": limit,
+            } }
+        }),
+        json!({
+            "name": "phone_notifications",
+            "description": format!("Read recent notifications on {phone}, newest first: app, title, text and time. Read-only."),
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string", "description": "Only notifications whose app, title or text contains this" },
+                "hours": { "type": "number", "description": "How many hours back to look (default 24)" },
+                "limit": limit,
+            } }
+        }),
+    ]
 }
 
 /// `approved` asks the user, for the tools that need it.
@@ -650,6 +686,9 @@ async fn call_tool(
     let accounts = if matches!(name, "emails" | "email") { server.accounts() } else { vec![] };
     let said = match (of, server.ready(of)) {
         _ if !accounts.is_empty() => mail::call(&accounts, name, args).await,
+        _ if name.starts_with("phone_") => crate::phone::ask(&name["phone_".len()..], args)
+            .await
+            .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default()),
         ("backrest", Some(c)) => run_backrest(client, &c).await,
         ("immich", Some(c)) => run_immich(client, &c, args).await,
         ("brave", Some(c)) => run_brave(client, &c, args).await,

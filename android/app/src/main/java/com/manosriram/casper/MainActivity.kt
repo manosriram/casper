@@ -20,6 +20,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         Casper.init(applicationContext)
+        if (Casper.host != null && Casper.prefs.getBoolean("bridge", false)) BridgeService.start(applicationContext)
         setContent {
             CasperTheme {
                 var settings by rememberSaveable { mutableStateOf(false) }

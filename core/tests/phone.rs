@@ -145,3 +145,44 @@ async fn live_preview_passes_through_once_the_phone_has_the_cookie() {
     assert!(stranger.starts_with("HTTP/1.1 401"), "{stranger}");
     m.shutdown();
 }
+
+#[tokio::test]
+async fn agents_ask_the_phone_through_the_bridge() {
+    let dir = std::env::temp_dir().join(format!("casper-phone-bridge-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = Manager::new(Store::open(&dir.join("test.db")).unwrap(), None, Box::new(|_| {}));
+    let server = Server::start_on(m.clone(), "127.0.0.1:0".parse().unwrap(), CODE.into()).await.unwrap();
+    let addr = server.addr;
+    let err = casper_core::phone::ask("sms", &json!({})).await.unwrap_err();
+    assert!(err.contains("No phone is answering"), "{err}");
+
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET /api/bridge?name=Pixel%209 HTTP/1.1\r\nAuthorization: Bearer {CODE}\r\n\r\n");
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut lines = BufReader::new(sock).lines();
+    while lines.next_line().await.unwrap().unwrap() != r#"{"type":"ready"}"# {}
+    assert_eq!(casper_core::phone::bridge_name().as_deref(), Some("Pixel 9"));
+    assert!(casper_core::phone::offers_bridge());
+
+    let asked = tokio::spawn(async { casper_core::phone::ask("sms", &json!({ "query": "AWS" })).await });
+    let ask: Value = loop {
+        let line = lines.next_line().await.unwrap().unwrap();
+        if line.contains(r#""ask""#) {
+            break serde_json::from_str(&line).unwrap();
+        }
+    };
+    assert_eq!((ask["what"].as_str(), ask["args"]["query"].as_str()), (Some("sms"), Some("AWS")));
+    let answer = json!({ "result": [{ "from": "AWS", "text": "Your code is 123456" }] });
+    let (status, _) = ask_(addr, &format!("/api/bridge/{}", ask["id"]), answer).await;
+    assert_eq!(status, 200);
+    assert_eq!(asked.await.unwrap().unwrap()[0]["text"], "Your code is 123456");
+
+    drop(lines);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // casper only notices a phone hung up when it next writes to it; a ping does that within 20 seconds.
+    m.shutdown();
+}
+
+async fn ask_(addr: std::net::SocketAddr, path: &str, body: Value) -> (u16, Value) {
+    ask(addr, "POST", path, CODE, body).await
+}
