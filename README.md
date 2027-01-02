@@ -18,6 +18,7 @@ casper brings Claude Code, OpenCode and Antigravity into a single chat interface
 - **Remote machines.** Run agents on any host reachable over Tailscale and SSH. When you add one, casper installs the agents you use on your Mac and opens your browser to sign in to them. They carry on when the connection drops, such as while your laptop sleeps, and casper catches up when it's back.
 - **Shared integrations.** Connect a service once and make it available to every agent through MCP: Backrest, Immich, email over IMAP (several accounts), Brave Search and Swiggy.
 - **Live preview.** View the application an agent is building next to the conversation.
+- **casper for Android.** Follow, answer and start threads from your phone over Tailscale, with Live Preview. Turn on Device Bridge and agents can read your texts, call log and notifications.
 
 ## Build
 
@@ -29,6 +30,8 @@ make install   # builds casper.app and copies it to /Applications
 ```
 
 `make dev` runs casper with its own database, and `make test` runs the tests, which need Node.js. `make help` lists the rest.
+
+The Android app is in `android/`. Build it with `cd android && ./gradlew assembleDebug`, then pair it with the address and code shown in casper's Settings under Phone.
 
 ## Architecture
 
@@ -55,6 +58,7 @@ The Rust core starts each CLI, translates its native protocol into a common set 
 - Backrest, Immich, email and Brave Search are read-only. Swiggy can place orders, so casper itself holds each of its actions until you approve it, whichever agent asked.
 - Signing in to an agent on another machine happens in your own browser. casper only opens that agent's own sign-in page.
 - The integration server listens on the loopback interface only, with a separate access token for each thread.
+- The phone server listens only on this Mac's Tailscale address, and only while Phone is turned on. It needs the pairing code, which you can replace at any time. Device Bridge is read-only.
 
 ## Roadmap
 
@@ -66,6 +70,6 @@ The Rust core starts each CLI, translates its native protocol into a common set 
 | 4 | Integrations: Backrest, Immich, email, Brave Search and Swiggy | Done |
 | 5 | Live preview for web applications | Done |
 | 6 | Live preview for Android and desktop applications | Planned |
-| 7 | casper for Android | Planned |
+| 7 | casper for Android | Done |
 
 macOS is the first supported platform, followed by Linux.
