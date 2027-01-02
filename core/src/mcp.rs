@@ -406,11 +406,16 @@ pub(crate) fn random_token() -> String {
 
 // ---- Minimal HTTP/1.1 + MCP JSON-RPC 2.0 handler ----
 
-async fn handle_conn(
-    sock: &mut tokio::net::TcpStream,
-    server: &McpServer,
-    client: &reqwest::Client,
-) -> Result<(), ()> {
+/// An HTTP/1.1 request, read in full.
+pub(crate) struct Request {
+    pub method: String,
+    pub path: String,
+    /// The `Authorization` header.
+    pub auth: String,
+    pub body: Vec<u8>,
+}
+
+pub(crate) async fn read_request(sock: &mut tokio::net::TcpStream) -> Result<Request, ()> {
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -431,8 +436,8 @@ async fn handle_conn(
     let mut lines = head.lines();
     let req_line = lines.next().unwrap_or_default();
     let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let path = parts.next().unwrap_or_default();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or_default().to_string();
 
     let mut content_len: usize = 0;
     let mut auth = String::new();
@@ -454,6 +459,16 @@ async fn handle_conn(
         }
         body.extend_from_slice(&chunk[..n]);
     }
+    Ok(Request { method, path, auth, body })
+}
+
+async fn handle_conn(
+    sock: &mut tokio::net::TcpStream,
+    server: &McpServer,
+    client: &reqwest::Client,
+) -> Result<(), ()> {
+    let Request { method, path, auth, body } = read_request(sock).await?;
+    let mut chunk = [0u8; 4096];
 
     let thread = {
         let threads = server.threads.read().unwrap_or_else(PoisonError::into_inner);
@@ -515,7 +530,7 @@ async fn handle_conn(
     Ok(())
 }
 
-async fn write_http(sock: &mut tokio::net::TcpStream, status: u16, reason: &str, body: &Value) {
+pub(crate) async fn write_http(sock: &mut tokio::net::TcpStream, status: u16, reason: &str, body: &Value) {
     let bytes = body.to_string();
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bytes}",

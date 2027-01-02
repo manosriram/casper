@@ -6,6 +6,7 @@ use crate::prefs::Prefs;
 use casper_core::agent::{Provider, program};
 use casper_core::machines::MachineStatus;
 use casper_core::mcp::IntegrationInfo;
+use casper_core::phone::Server;
 use casper_core::preview::PreviewTarget;
 use casper_core::store::{Item, Machine, Store};
 use casper_core::threads::{Manager, Status, Summary, Target, Update};
@@ -98,6 +99,8 @@ pub struct State {
     pub drafts: HashMap<Option<i64>, String>,
     /// The model chosen for the next new thread, if any.
     pub model: Option<(Provider, String)>,
+    /// The server the phone talks to while it's on, or why it couldn't start.
+    pub phone: Option<Result<Server, String>>,
     /// The machine chosen for it.
     pub machine: Option<i64>,
     /// The folder chosen for it.
@@ -160,6 +163,7 @@ impl State {
                 items: vec![],
                 drafts: HashMap::new(),
                 model: None,
+                phone: None,
                 machine: None,
                 folder: None,
                 checking: 0,
@@ -181,6 +185,34 @@ impl State {
         });
         let checked = self.check(None, cx);
         cx.spawn(async move |_, _| report(checked.await)).detach();
+        self.serve_phone(cx);
+    }
+
+    /// Starts or stops the server the phone talks to, as the preferences say. Dropping it stops it.
+    pub fn serve_phone(&mut self, cx: &mut Context<Self>) {
+        self.phone = None;
+        cx.notify();
+        if !self.prefs.phone {
+            return;
+        }
+        let started = self.call(|core| async move { Server::start(core).await });
+        cx.spawn(async move |this, cx| {
+            let started = started.await;
+            this.update(cx, |this, cx| {
+                if this.prefs.phone {
+                    this.phone = Some(started);
+                }
+                cx.notify();
+            })
+        })
+        .detach();
+    }
+
+    /// A new pairing code. Phones paired with the old one have to pair again.
+    pub fn new_phone_code(&mut self, cx: &mut Context<Self>) {
+        self.phone = None;
+        report(Server::forget());
+        self.serve_phone(cx);
     }
 
     /// Runs `f`, which can change the machines and returns how some of them are, and brings the list up to date.

@@ -243,11 +243,33 @@ impl Settings {
         let about = "Claude and Antigravity run what's safe without asking, and ask before anything risky. OpenCode \
             has no auto mode. Running threads switch at once.";
         let start = row("Default machine", Some("New threads start on this machine.".into()), cx);
+        let phone = Switch::new("phone").cursor_pointer().color(cx.theme().success);
+        let phone = phone.checked(s.prefs.phone).accessibility_label("Phone");
+        let phone = phone.on_change(cx.listener(|this, on: &bool, _, cx| {
+            let on = *on;
+            this.state.update(cx, |s, cx| {
+                s.set(|p| p.phone = on, cx);
+                s.serve_phone(cx);
+            });
+        }));
+        let said: SharedString = match &s.phone {
+            Some(Ok(server)) => format!("On your phone, enter {} and the code {}.", server.addr.ip(), server.code).into(),
+            Some(Err(e)) => e.clone().into(),
+            None if s.prefs.phone => "Starting…".into(),
+            None => "Follow and answer your threads from the casper app on Android, over Tailscale.".into(),
+        };
+        let code = matches!(s.phone, Some(Ok(_))).then(|| {
+            let code = button("phone-code").ghost().small().label("New Code");
+            code.tooltip("Phones paired with this code have to pair again")
+                .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.new_phone_code(cx))))
+        });
+        let phone = row("Phone", Some(said), cx).children(code).child(phone);
         v_flex()
             .child(start.child(boxed(div()).child(machine)))
             .child(model.child(boxed(div()).child(self.start.draw(name, false))))
             .child(row("Auto mode", Some(about.into()), cx).child(auto))
             .child(row("Open Live Preview when a dev server starts", None, cx).child(preview))
+            .child(phone)
     }
 
     // ---- Machines ----
